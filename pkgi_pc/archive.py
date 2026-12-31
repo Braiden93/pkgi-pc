@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from .transfer import FAT32_MAX_BYTES, StagedFile
 
 INDEX_FILENAME = "index.json"
 METADATA_FILENAME = "metadata.json"
+_METADATA_LOCK = threading.Lock()
 
 
 @dataclass
@@ -117,6 +119,16 @@ def update_bundle_metadata(
     rap_path: Optional[Path] = None,
 ) -> dict:
     """Create or update <bundle_dir>/metadata.json with game name, packages, updates, and RAPs."""
+    with _METADATA_LOCK:
+        return _update_bundle_metadata_unlocked(bundle_dir, item, dest_file, rap_path)
+
+
+def _update_bundle_metadata_unlocked(
+    bundle_dir: Path,
+    item: CatalogItem,
+    dest_file: Path,
+    rap_path: Optional[Path] = None,
+) -> dict:
     bundle_dir.mkdir(parents=True, exist_ok=True)
     meta_path = bundle_dir / METADATA_FILENAME
     meta: dict = {}

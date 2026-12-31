@@ -227,21 +227,20 @@ class PS3FtpTransfer:
 
     @staticmethod
     def _build_mirror_config_text(existing_text: str, mirror_url: str) -> str:
-        """Strip existing url/url_* lines and prepend our LAN PKGi mirror URL while keeping user prefs."""
+        """Strip existing url/url_* lines and prepend our LAN PKGi mirror URL while keeping user prefs.
+
+        Note: bucanero/pkgi-ps3 expects pure `key value` lines with no `#` comments.
+        """
         kept_lines: list[str] = []
         for raw in (existing_text or "").splitlines():
             stripped = raw.strip()
-            if not stripped:
+            if not stripped or stripped.startswith("#"):
                 continue
             low = stripped.lower()
-            if low.startswith("url ") or low.startswith("url_") or low.startswith("# pkgi-pc mirror"):
+            if low.startswith("url ") or low.startswith("url_"):
                 continue
             kept_lines.append(stripped)
-        header = [
-            "# PKGi-PC Mirror config (original backed up to config.txt.pkgi_pc.bak)",
-            f"url {mirror_url.strip()}",
-        ]
-        return "\n".join(header + kept_lines) + "\n"
+        return "\n".join([f"url {mirror_url.strip()}"] + kept_lines) + "\n"
 
     @staticmethod
     def _is_pkgi_cache_file(filename: str) -> bool:
@@ -341,10 +340,26 @@ class PS3FtpTransfer:
                 new_text = PS3FtpTransfer._build_mirror_config_text(existing_text, mirror_url)
                 ftp.storbinary(f"STOR {cfg_name}", io.BytesIO(new_text.encode("utf-8")))
 
+                # Also push the live pkgi.txt directly to USRDIR so PS3 PKGi loads the mirror immediately
+                pushed_pkgi = False
+                try:
+                    resp = requests.get(mirror_url.strip(), timeout=timeout)
+                    if resp.status_code == 200 and resp.content is not None:
+                        ftp.storbinary("STOR pkgi.txt", io.BytesIO(resp.content))
+                        pushed_pkgi = True
+                except Exception:
+                    pass
+
             if webman_notify:
-                PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: LAN Mirror active! Open PKGi and press Refresh.")
+                msg_popup = (
+                    "PKGi-PC: LAN Mirror synced! Open PKGi to browse."
+                    if pushed_pkgi
+                    else "PKGi-PC: LAN Mirror active! Open PKGi and press Refresh."
+                )
+                PS3FtpTransfer.send_webman_notify(host.strip(), msg_popup)
             bak_note = f"backed up {len(backed_up_files)} file(s) to {bak_dir}/" if backed_up_files else f"existing {bak_dir}/ preserved"
-            return True, f"Switched PS3 PKGi -> {mirror_url} ({bak_note}, cleared {cleared} cached DB file(s))."
+            sync_note = ", pushed fresh pkgi.txt" if pushed_pkgi else ""
+            return True, f"Switched PS3 PKGi -> {mirror_url} ({bak_note}, cleared {cleared} cached DB file(s){sync_note})."
         except Exception as exc:
             return False, f"PS3 FTP config update failed: {exc}"
 
@@ -523,6 +538,7 @@ def generate_lan_pkgi_manifest(staging_dir: Path, base_url: str, url_prefix: str
             if len(raw) == 16:
                 rap_map[sf.path.stem] = raw.hex().upper()
 
+    cid_re = re.compile(r"([A-Z]{2}\d{4}-[A-Z]{4}\d{5}_\d{2}-[A-Z0-9]{16})", re.IGNORECASE)
     for idx, sf in enumerate(staged):
         if sf.kind != "PKG":
             continue
@@ -530,8 +546,9 @@ def generate_lan_pkgi_manifest(staging_dir: Path, base_url: str, url_prefix: str
         if rel_posix in seen_rel:
             continue
         stem = sf.path.stem
-        rap_hex = rap_map.get(stem, "")
-        cid = stem if "-" in stem else f"UP0000-LOCAL{idx:04d}_00-0000000000000000"
+        m_cid = cid_re.search(stem)
+        cid = m_cid.group(1).upper() if m_cid else f"UP0000-LOCAL{idx:04d}_00-0000000000000000"
+        rap_hex = rap_map.get(cid, rap_map.get(stem, ""))
         lines.append(f"{cid},1,{_clean_csv_field(stem)},Local LAN package,{rap_hex},{_build_url(rel_posix)},{sf.size},")
 
     manifest_path = root / "pkgi.txt"
