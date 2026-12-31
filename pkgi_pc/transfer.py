@@ -244,6 +244,25 @@ class PS3FtpTransfer:
         return "\n".join(header + kept_lines) + "\n"
 
     @staticmethod
+    def _is_pkgi_cache_file(filename: str) -> bool:
+        """Return True for PKGi PS3 cached database/format files in USRDIR."""
+        low = filename.lower()
+        return low == "pkgi.txt" or low == "dbformat.txt" or (low.startswith("pkgi_") and low.endswith(".txt"))
+
+    @staticmethod
+    def _list_ftp_filenames(ftp: ftplib.FTP) -> list[str]:
+        """List plain filenames in the current FTP working directory."""
+        names: list[str] = []
+        try:
+            for entry in ftp.nlst():
+                base = entry.rstrip("/").split("/")[-1]
+                if base and base not in (".", ".."):
+                    names.append(base)
+        except ftplib.error_perm:
+            pass
+        return names
+
+    @staticmethod
     def apply_pkgi_mirror_config(
         host: str,
         port: int,
@@ -254,14 +273,15 @@ class PS3FtpTransfer:
         webman_notify: bool = True,
         timeout: int = 10,
     ) -> tuple[bool, str]:
-        """Connect to PS3 FTP, back up existing PKGi config.txt once, and point PKGi to our LAN mirror."""
+        """Connect to PS3 FTP, back up existing PKGi config + cached DBs once, clear cache, and point to our LAN mirror."""
         if not host.strip():
             return False, "Enter your PS3 IP address first."
         if not mirror_url.strip():
             return False, "Start the Local Mirror or connect to Remote Server first so a mirror URL is available."
 
         cfg_name = "config.txt"
-        bak_name = "config.txt.pkgi_pc.bak"
+        bak_dir = "pkgi_pc_backup"
+        legacy_bak = "config.txt.pkgi_pc.bak"
         try:
             with ftplib.FTP() as ftp:
                 ftp.connect(host.strip(), int(port or 21), timeout=timeout)
@@ -269,29 +289,62 @@ class PS3FtpTransfer:
                 ftp.set_pasv(True)
                 ftp.cwd(pkgi_usrdir)
 
-                def _download_bytes(name: str) -> Optional[bytes]:
+                def _download_bytes(path_or_name: str) -> Optional[bytes]:
                     buf = io.BytesIO()
                     try:
-                        ftp.retrbinary(f"RETR {name}", buf.write)
+                        ftp.retrbinary(f"RETR {path_or_name}", buf.write)
                         return buf.getvalue()
                     except ftplib.error_perm:
                         return None
 
-                existing_bytes = _download_bytes(cfg_name)
-                bak_exists = _download_bytes(bak_name) is not None
-                backed_up = False
-                if existing_bytes is not None and not bak_exists:
-                    ftp.storbinary(f"STOR {bak_name}", io.BytesIO(existing_bytes))
-                    backed_up = True
+                def _ensure_backup_dir() -> None:
+                    try:
+                        ftp.mkd(bak_dir)
+                    except ftplib.error_perm:
+                        pass
 
-                existing_text = existing_bytes.decode("utf-8", errors="replace") if existing_bytes else ""
+                usrdir_files = PS3FtpTransfer._list_ftp_filenames(ftp)
+                existing_cfg = _download_bytes(cfg_name)
+                has_backup = _download_bytes(f"{bak_dir}/{cfg_name}") is not None
+                backed_up_files: list[str] = []
+
+                # Back up original config.txt + all cached pkgi*.txt / dbformat.txt once
+                if not has_backup:
+                    _ensure_backup_dir()
+                    # If an earlier version created config.txt.pkgi_pc.bak, migrate it into pkgi_pc_backup/config.txt
+                    legacy_bytes = _download_bytes(legacy_bak)
+                    if legacy_bytes is not None:
+                        ftp.storbinary(f"STOR {bak_dir}/{cfg_name}", io.BytesIO(legacy_bytes))
+                        backed_up_files.append(cfg_name)
+                    elif existing_cfg is not None:
+                        ftp.storbinary(f"STOR {bak_dir}/{cfg_name}", io.BytesIO(existing_cfg))
+                        backed_up_files.append(cfg_name)
+
+                    for fname in usrdir_files:
+                        if PS3FtpTransfer._is_pkgi_cache_file(fname):
+                            raw = _download_bytes(fname)
+                            if raw is not None:
+                                ftp.storbinary(f"STOR {bak_dir}/{fname}", io.BytesIO(raw))
+                                backed_up_files.append(fname)
+
+                # Clear all cached pkgi.txt / pkgi_*.txt / dbformat.txt so PS3 PKGi is forced to refresh cleanly
+                cleared = 0
+                for fname in usrdir_files:
+                    if PS3FtpTransfer._is_pkgi_cache_file(fname):
+                        try:
+                            ftp.delete(fname)
+                            cleared += 1
+                        except ftplib.error_perm:
+                            pass
+
+                existing_text = existing_cfg.decode("utf-8", errors="replace") if existing_cfg else ""
                 new_text = PS3FtpTransfer._build_mirror_config_text(existing_text, mirror_url)
                 ftp.storbinary(f"STOR {cfg_name}", io.BytesIO(new_text.encode("utf-8")))
 
             if webman_notify:
                 PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: LAN Mirror active! Open PKGi and press Refresh.")
-            bak_note = " (original backed up to config.txt.pkgi_pc.bak)" if backed_up else " (existing backup preserved)"
-            return True, f"Updated {pkgi_usrdir}/config.txt -> {mirror_url}{bak_note}"
+            bak_note = f"backed up {len(backed_up_files)} file(s) to {bak_dir}/" if backed_up_files else f"existing {bak_dir}/ preserved"
+            return True, f"Switched PS3 PKGi -> {mirror_url} ({bak_note}, cleared {cleared} cached DB file(s))."
         except Exception as exc:
             return False, f"PS3 FTP config update failed: {exc}"
 
@@ -305,11 +358,12 @@ class PS3FtpTransfer:
         webman_notify: bool = True,
         timeout: int = 10,
     ) -> tuple[bool, str]:
-        """Restore config.txt.pkgi_pc.bak back to config.txt on the PS3 over FTP."""
+        """Clear mirror cache and restore original config.txt + backed-up DB files from pkgi_pc_backup/."""
         if not host.strip():
             return False, "Enter your PS3 IP address first."
         cfg_name = "config.txt"
-        bak_name = "config.txt.pkgi_pc.bak"
+        bak_dir = "pkgi_pc_backup"
+        legacy_bak = "config.txt.pkgi_pc.bak"
         try:
             with ftplib.FTP() as ftp:
                 ftp.connect(host.strip(), int(port or 21), timeout=timeout)
@@ -317,16 +371,59 @@ class PS3FtpTransfer:
                 ftp.set_pasv(True)
                 ftp.cwd(pkgi_usrdir)
 
-                buf = io.BytesIO()
+                def _download_bytes(path_or_name: str) -> Optional[bytes]:
+                    buf = io.BytesIO()
+                    try:
+                        ftp.retrbinary(f"RETR {path_or_name}", buf.write)
+                        return buf.getvalue()
+                    except ftplib.error_perm:
+                        return None
+
+                # List files inside pkgi_pc_backup/
+                backup_files: list[str] = []
                 try:
-                    ftp.retrbinary(f"RETR {bak_name}", buf.write)
+                    ftp.cwd(f"{pkgi_usrdir}/{bak_dir}")
+                    backup_files = PS3FtpTransfer._list_ftp_filenames(ftp)
+                    ftp.cwd(pkgi_usrdir)
                 except ftplib.error_perm:
-                    return False, f"No backup found at {pkgi_usrdir}/{bak_name}."
-                ftp.storbinary(f"STOR {cfg_name}", io.BytesIO(buf.getvalue()))
+                    ftp.cwd(pkgi_usrdir)
+
+                if not backup_files:
+                    legacy_bytes = _download_bytes(legacy_bak)
+                    if legacy_bytes is None:
+                        return False, f"No backup found in {pkgi_usrdir}/{bak_dir}/."
+                    # Clear mirror cache before restoring legacy backup
+                    for fname in PS3FtpTransfer._list_ftp_filenames(ftp):
+                        if PS3FtpTransfer._is_pkgi_cache_file(fname):
+                            try:
+                                ftp.delete(fname)
+                            except ftplib.error_perm:
+                                pass
+                    ftp.storbinary(f"STOR {cfg_name}", io.BytesIO(legacy_bytes))
+                    if webman_notify:
+                        PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: Original PKGi config restored!")
+                    return True, f"Restored {pkgi_usrdir}/config.txt from legacy backup and cleared mirror cache."
+
+                # Clear our mirror's cached pkgi*.txt / dbformat.txt before restoring original repo files
+                cleared = 0
+                for fname in PS3FtpTransfer._list_ftp_filenames(ftp):
+                    if PS3FtpTransfer._is_pkgi_cache_file(fname):
+                        try:
+                            ftp.delete(fname)
+                            cleared += 1
+                        except ftplib.error_perm:
+                            pass
+
+                restored = 0
+                for fname in backup_files:
+                    raw = _download_bytes(f"{bak_dir}/{fname}")
+                    if raw is not None:
+                        ftp.storbinary(f"STOR {fname}", io.BytesIO(raw))
+                        restored += 1
 
             if webman_notify:
-                PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: Original PKGi config.txt restored!")
-            return True, f"Restored {pkgi_usrdir}/config.txt from backup."
+                PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: Original PKGi repo & config restored!")
+            return True, f"Restored {restored} file(s) from {bak_dir}/ and cleared {cleared} mirror cache file(s)."
         except Exception as exc:
             return False, f"PS3 FTP restore failed: {exc}"
 
