@@ -125,7 +125,10 @@ def _make_handler(state: RemoteBackendState):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            pass
+            msg = format % args if args else format
+            if "/api/queue" in msg:
+                return
+            print(f"[{self.client_address[0]}] {msg}", flush=True)
 
         def _send_json(self, code: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -136,13 +139,15 @@ def _make_handler(state: RemoteBackendState):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_text(self, code: int, text: str, content_type: str = "text/plain; charset=utf-8") -> None:
+        def _send_text(self, code: int, text: str, content_type: str = "text/plain; charset=utf-8", head_only: bool = False) -> None:
             body = text.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
         def _check_auth(self) -> bool:
             if not state.token:
@@ -160,9 +165,9 @@ def _make_handler(state: RemoteBackendState):
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
 
-        def _serve_file_with_range(self, file_path: Path) -> None:
+        def _serve_file_with_range(self, file_path: Path, head_only: bool = False) -> None:
             if not file_path.is_file():
-                self._send_text(404, "File not found\n")
+                self._send_text(404, "File not found\n", head_only=head_only)
                 return
             file_size = file_path.stat().st_size
             range_header = self.headers.get("Range")
@@ -179,6 +184,7 @@ def _make_handler(state: RemoteBackendState):
                         self.send_response(416)
                         self.send_header("Content-Range", f"bytes */{file_size}")
                         self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         return
                     end = min(end, file_size - 1)
@@ -191,7 +197,11 @@ def _make_handler(state: RemoteBackendState):
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.send_header("Content-Length", str(length))
+            self.send_header("Connection", "close")
             self.end_headers()
+
+            if head_only:
+                return
 
             bufsize = 262144
             remaining = length
@@ -206,6 +216,29 @@ def _make_handler(state: RemoteBackendState):
                     except (BrokenPipeError, ConnectionResetError):
                         break
                     remaining -= len(chunk)
+
+        def do_HEAD(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            host_hdr = self.headers.get("Host", "")
+            base = state.base_url(host_hdr)
+
+            if path == "/pkgi.txt":
+                manifest = generate_lan_pkgi_manifest(state.library_dir, base, url_prefix="files")
+                self._send_text(200, manifest.read_text(encoding="utf-8"), head_only=True)
+                return
+
+            if path.startswith("/files/"):
+                rel = unquote(path[len("/files/"):]).lstrip("/")
+                target = (state.library_dir / rel).resolve()
+                lib_root = state.library_dir.resolve()
+                if lib_root not in target.parents and target != lib_root:
+                    self._send_text(403, "Forbidden\n", head_only=True)
+                    return
+                self._serve_file_with_range(target, head_only=True)
+                return
+
+            self._send_text(404, "Not found\n", head_only=True)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)

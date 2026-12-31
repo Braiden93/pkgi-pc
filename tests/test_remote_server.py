@@ -106,7 +106,12 @@ def test_remote_cli_server_download_library_and_lan_pkgi_mirror(tmp_path: Path):
         pkg_mirror_url = cols[5]
         assert "/files/" in pkg_mirror_url
 
-        # Verify HTTP Range resume on /files/...
+        # Verify HEAD (used by PS3 PKGi / XMB Download Manager) and HTTP Range resume on /files/...
+        r_head = requests.head(pkg_mirror_url, timeout=5)
+        assert r_head.status_code == 200
+        assert int(r_head.headers["Content-Length"]) == len(pkg_bytes)
+        assert r_head.headers.get("Accept-Ranges") == "bytes"
+
         r_range = requests.get(pkg_mirror_url, headers={"Range": "bytes=0-12"}, timeout=5)
         assert r_range.status_code == 206
         assert r_range.content == b"PS3_PKG_DATA_"
