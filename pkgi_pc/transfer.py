@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import BinaryIO, Callable, Optional
 from urllib.parse import quote
 
 import requests
@@ -28,6 +28,7 @@ class StagedFile:
     kind: str  # "PKG", "RAP", "FIRMWARE", "OTHER"
     size: int
     exceeds_fat32: bool
+    open_stream: Optional[Callable[[], BinaryIO]] = None
 
 
 def scan_staged_files(staging_dir: Path) -> list[StagedFile]:
@@ -212,7 +213,8 @@ class PS3FtpTransfer:
                     if progress_cb:
                         progress_cb(f"Uploading {remote_name}", sent_total, total_bytes, file_sent / elapsed)
 
-                with sf.path.open("rb") as fh:
+                stream_ctx = sf.open_stream() if sf.open_stream is not None else sf.path.open("rb")
+                with stream_ctx as fh:
                     ftp.storbinary(f"STOR {remote_name}", fh, blocksize=262144, callback=_cb)
 
                 uploaded += 1

@@ -209,6 +209,12 @@ class AppSettings:
     staging_dir: str = ""
     archive_dir: str = ""
     archive_move_files: bool = False
+    smb_host: str = ""
+    smb_port: int = 445
+    smb_share: str = ""
+    smb_path: str = "ps3/PKGi"
+    smb_username: str = ""
+    smb_password: str = ""
     download_engine: str = "aria2"  # "aria2", "fdm", "builtin"
     connections_per_file: int = 16
     fdm_path: str = ""

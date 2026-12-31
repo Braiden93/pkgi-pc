@@ -40,13 +40,11 @@ from PySide6.QtWidgets import (
 from .. import __app_name__, __version__
 from ..archive import (
     BundleRecord,
-    archive_bundle,
-    load_index,
-    rebuild_index,
     scan_bundle_files,
     scan_bundles,
 )
 from ..aria2_engine import find_fdm
+from ..smb_archive import SmbArchiveClient, SmbTarget, parse_smb_uri
 from ..downloader import DownloadManager
 from ..models import (
     AppSettings,
@@ -91,6 +89,8 @@ class _BridgeSignals(QObject):
     ftp_test_done = Signal(bool, str)
     archive_progress = Signal(str, int, int)
     archive_done = Signal(int, list)
+    smb_test_done = Signal(bool, str)
+    smb_index_done = Signal(list, str)
 
 
 class MainWindow(QMainWindow):
@@ -121,6 +121,8 @@ class MainWindow(QMainWindow):
         self.signals.ftp_test_done.connect(self._on_ftp_test_done)
         self.signals.archive_progress.connect(self._on_archive_progress)
         self.signals.archive_done.connect(self._on_archive_done)
+        self.signals.smb_test_done.connect(self._on_smb_test_done)
+        self.signals.smb_index_done.connect(self._on_smb_index_done)
 
         self.downloader = DownloadManager(
             staging_dir=self.staging_dir,
@@ -469,32 +471,56 @@ class MainWindow(QMainWindow):
         staged_layout.addWidget(self.staged_table)
         splitter.addWidget(staged_box)
 
-        # Middle: Archive Library (SMB mount + index.json mini-database)
-        archive_box = QGroupBox("Archive Library (SMB Share — index.json Mini-Database)")
+        # Middle: Archive Library (Direct SMB2/SMB3 Client — no OS mount required)
+        archive_box = QGroupBox("Archive Library (Direct SMB2/SMB3 Client — index.json Mini-Database)")
         archive_layout = QVBoxLayout(archive_box)
 
-        arch_top = QHBoxLayout()
-        arch_top.addWidget(QLabel("SMB Archive Path:"))
-        self.archive_dir_input = QLineEdit(self.settings.archive_dir)
-        self.archive_dir_input.setPlaceholderText("e.g. /mnt/drive4/ps3/PKGi or mounted SMB share folder")
-        arch_top.addWidget(self.archive_dir_input, stretch=2)
+        smb_row1 = QHBoxLayout()
+        smb_row1.addWidget(QLabel("SMB Host:"))
+        self.smb_host_input = QLineEdit(self.settings.smb_host)
+        self.smb_host_input.setPlaceholderText("192.168.1.2 (or smb://host/share/path)")
+        smb_row1.addWidget(self.smb_host_input, stretch=2)
 
-        btn_pick_arch = QPushButton("Browse...")
-        btn_pick_arch.clicked.connect(self._pick_archive_dir)
-        arch_top.addWidget(btn_pick_arch)
+        smb_row1.addWidget(QLabel("Port:"))
+        self.smb_port_input = QSpinBox()
+        self.smb_port_input.setRange(1, 65535)
+        self.smb_port_input.setValue(self.settings.smb_port)
+        smb_row1.addWidget(self.smb_port_input)
 
-        btn_load_arch = QPushButton("Load Index")
-        btn_load_arch.clicked.connect(self.refresh_archive_index)
-        arch_top.addWidget(btn_load_arch)
+        smb_row1.addWidget(QLabel("Share:"))
+        self.smb_share_input = QLineEdit(self.settings.smb_share)
+        self.smb_share_input.setPlaceholderText("drive4")
+        smb_row1.addWidget(self.smb_share_input, stretch=1)
 
-        btn_rebuild_arch = QPushButton("Rebuild index.json")
-        btn_rebuild_arch.clicked.connect(self._rebuild_archive_index)
-        arch_top.addWidget(btn_rebuild_arch)
+        smb_row1.addWidget(QLabel("Path:"))
+        self.smb_path_input = QLineEdit(self.settings.smb_path)
+        self.smb_path_input.setPlaceholderText("ps3/PKGi")
+        smb_row1.addWidget(self.smb_path_input, stretch=2)
+        archive_layout.addLayout(smb_row1)
 
-        btn_open_arch = QPushButton("Open")
-        btn_open_arch.clicked.connect(self._open_archive_dir)
-        arch_top.addWidget(btn_open_arch)
-        archive_layout.addLayout(arch_top)
+        smb_row2 = QHBoxLayout()
+        smb_row2.addWidget(QLabel("User:"))
+        self.smb_user_input = QLineEdit(self.settings.smb_username)
+        self.smb_user_input.setPlaceholderText("thunder (blank = guest)")
+        smb_row2.addWidget(self.smb_user_input, stretch=1)
+
+        smb_row2.addWidget(QLabel("Pass:"))
+        self.smb_pass_input = QLineEdit(self.settings.smb_password)
+        self.smb_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
+        smb_row2.addWidget(self.smb_pass_input, stretch=1)
+
+        self.btn_smb_test = QPushButton("Test SMB")
+        self.btn_smb_test.clicked.connect(self._test_smb_connection)
+        smb_row2.addWidget(self.btn_smb_test)
+
+        self.btn_load_arch = QPushButton("Load Index")
+        self.btn_load_arch.clicked.connect(self.refresh_archive_index)
+        smb_row2.addWidget(self.btn_load_arch)
+
+        self.btn_rebuild_arch = QPushButton("Rebuild index.json")
+        self.btn_rebuild_arch.clicked.connect(self._rebuild_archive_index)
+        smb_row2.addWidget(self.btn_rebuild_arch)
+        archive_layout.addLayout(smb_row2)
 
         arch_search_row = QHBoxLayout()
         self.archive_search_input = QLineEdit()
@@ -658,14 +684,20 @@ class MainWindow(QMainWindow):
         stg_row.addWidget(btn_browse_stg)
         form.addRow("Staging Directory:", stg_row)
 
-        arch_row = QHBoxLayout()
-        self.set_archive_dir = QLineEdit(self.settings.archive_dir)
-        self.set_archive_dir.setPlaceholderText("Mounted SMB share path (e.g. /mnt/drive4/ps3/PKGi)")
-        btn_browse_arch = QPushButton("Browse...")
-        btn_browse_arch.clicked.connect(lambda: self._pick_dir(self.set_archive_dir))
-        arch_row.addWidget(self.set_archive_dir)
-        arch_row.addWidget(btn_browse_arch)
-        form.addRow("Archive Directory (SMB):", arch_row)
+        smb_cfg_row = QHBoxLayout()
+        self.set_smb_host = QLineEdit(self.settings.smb_host)
+        self.set_smb_host.setPlaceholderText("192.168.1.2")
+        self.set_smb_share = QLineEdit(self.settings.smb_share)
+        self.set_smb_share.setPlaceholderText("drive4")
+        self.set_smb_path = QLineEdit(self.settings.smb_path)
+        self.set_smb_path.setPlaceholderText("ps3/PKGi")
+        smb_cfg_row.addWidget(QLabel("Host:"))
+        smb_cfg_row.addWidget(self.set_smb_host, stretch=2)
+        smb_cfg_row.addWidget(QLabel("Share:"))
+        smb_cfg_row.addWidget(self.set_smb_share, stretch=1)
+        smb_cfg_row.addWidget(QLabel("Path:"))
+        smb_cfg_row.addWidget(self.set_smb_path, stretch=2)
+        form.addRow("SMB Archive Target:", smb_cfg_row)
 
         rpcs3_row = QHBoxLayout()
         self.set_rpcs3_yml = QLineEdit(self.settings.rpcs3_games_yml)
@@ -1127,51 +1159,117 @@ class MainWindow(QMainWindow):
         rows = sorted({idx.row() for idx in self.archive_table.selectionModel().selectedRows()})
         return [self._filtered_archive_bundles[r] for r in rows if 0 <= r < len(self._filtered_archive_bundles)]
 
-    def _pick_archive_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self,
-            "Select Mounted SMB Archive Folder (e.g. /mnt/drive4/ps3/PKGi)",
-            self.archive_dir_input.text().strip() or str(Path.home()),
+    def _current_smb_target(self, persist: bool = False) -> SmbTarget:
+        raw_host = self.smb_host_input.text().strip()
+        port = self.smb_port_input.value()
+        share = self.smb_share_input.text().strip()
+        subpath = self.smb_path_input.text().strip()
+        if raw_host.lower().startswith("smb://") or raw_host.startswith("\\\\"):
+            p_host, p_port, p_share, p_sub = parse_smb_uri(raw_host)
+            raw_host = p_host
+            if p_port:
+                port = p_port
+            if p_share and not share:
+                share = p_share
+            if p_sub and (not subpath or subpath == "ps3/PKGi"):
+                subpath = p_sub
+            self.smb_host_input.setText(raw_host)
+            self.smb_port_input.setValue(port)
+            self.smb_share_input.setText(share)
+            self.smb_path_input.setText(subpath)
+
+        target = SmbTarget(
+            host=raw_host,
+            port=port,
+            share=share,
+            base_path=subpath,
+            username=self.smb_user_input.text().strip(),
+            password=self.smb_pass_input.text(),
         )
-        if chosen:
-            self.archive_dir_input.setText(chosen)
-            self.set_archive_dir.setText(chosen)
-            self.settings.archive_dir = chosen
+        if persist:
+            self.settings.smb_host = target.host
+            self.settings.smb_port = target.port
+            self.settings.smb_share = target.share
+            self.settings.smb_path = target.base_path
+            self.settings.smb_username = target.username
+            self.settings.smb_password = target.password
+            self.set_smb_host.setText(target.host)
+            self.set_smb_share.setText(target.share)
+            self.set_smb_path.setText(target.base_path)
             self.settings.save()
+        return target
+
+    def _test_smb_connection(self) -> None:
+        target = self._current_smb_target(persist=True)
+        if not target.is_configured:
+            QMessageBox.information(self, "SMB Not Configured", "Enter an SMB Host (e.g. 192.168.1.2) and Share (e.g. drive4) first.")
+            return
+        self.btn_smb_test.setEnabled(False)
+        self.transfer_log.appendPlainText(f"Testing direct SMB connection to {target.display_uri}...")
+
+        def _worker():
+            ok, msg = SmbArchiveClient(target).test_connection()
+            self.signals.smb_test_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_smb_test_done(self, ok: bool, msg: str) -> None:
+        self.btn_smb_test.setEnabled(True)
+        self.transfer_log.appendPlainText(msg)
+        self._set_status(msg)
+        if ok:
             self.refresh_archive_index()
 
-    def _open_archive_dir(self) -> None:
-        arch = self.archive_dir_input.text().strip()
-        if arch and Path(arch).exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(arch))
-
     def refresh_archive_index(self) -> None:
-        arch_str = self.archive_dir_input.text().strip() if hasattr(self, "archive_dir_input") else self.settings.archive_dir
-        if not arch_str:
+        if not hasattr(self, "smb_host_input"):
+            return
+        target = self._current_smb_target(persist=False)
+        if not target.is_configured:
             self._archive_bundles = []
             self._render_archive_table()
             if hasattr(self, "archive_summary_label"):
-                self.archive_summary_label.setText("Set SMB Archive path")
+                self.archive_summary_label.setText("Set SMB Host & Share")
             return
-        arch_path = Path(arch_str)
-        if not arch_path.exists():
-            self._archive_bundles = []
-            self._render_archive_table()
-            self.archive_summary_label.setText("Path not mounted / not found")
-            return
-        self.settings.archive_dir = arch_str
-        self._archive_bundles = load_index(arch_path)
-        self._render_archive_table()
+        self.btn_load_arch.setEnabled(False)
+        self.archive_summary_label.setText("Loading index.json over SMB...")
+
+        def _worker():
+            try:
+                records = SmbArchiveClient(target).load_index()
+                self.signals.smb_index_done.emit(records, f"Loaded {len(records)} bundle(s) from {target.display_uri}")
+            except Exception as exc:
+                self.signals.smb_index_done.emit([], f"SMB load failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _rebuild_archive_index(self) -> None:
-        arch_str = self.archive_dir_input.text().strip()
-        if not arch_str or not Path(arch_str).exists():
-            QMessageBox.information(self, "Archive Path Missing", "Select an existing mounted SMB Archive directory first.")
+        target = self._current_smb_target(persist=True)
+        if not target.is_configured:
+            QMessageBox.information(self, "SMB Not Configured", "Enter an SMB Host and Share first.")
             return
-        self._archive_bundles = rebuild_index(Path(arch_str))
+        self.btn_rebuild_arch.setEnabled(False)
+        self.transfer_log.appendPlainText(f"Rebuilding remote index.json on {target.display_uri}...")
+
+        def _worker():
+            try:
+                records = SmbArchiveClient(target).rebuild_index()
+                self.signals.smb_index_done.emit(records, f"Rebuilt index.json on {target.display_uri} ({len(records)} bundle(s)).")
+            except Exception as exc:
+                self.signals.smb_index_done.emit([], f"SMB rebuild failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_smb_index_done(self, records: list, msg: str) -> None:
+        self.btn_load_arch.setEnabled(True)
+        self.btn_rebuild_arch.setEnabled(True)
+        self._archive_bundles = list(records)
         self._render_archive_table()
-        self.transfer_log.appendPlainText(f"Rebuilt index.json in {arch_str} ({len(self._archive_bundles)} bundle(s)).")
-        self._set_status(f"Rebuilt archive index.json ({len(self._archive_bundles)} bundle(s)).")
+        if "failed:" in msg.lower():
+            self.archive_summary_label.setText("SMB error")
+            self.transfer_log.appendPlainText(msg)
+        else:
+            self.transfer_log.appendPlainText(msg)
+        self._set_status(msg)
 
     def _render_archive_table(self) -> None:
         query = self.archive_search_input.text().strip().lower() if hasattr(self, "archive_search_input") else ""
@@ -1197,7 +1295,7 @@ class MainWindow(QMainWindow):
             self.archive_table.setItem(r, 4, QTableWidgetItem(rec.update_versions))
             self.archive_table.setItem(r, 5, QTableWidgetItem(str(len(rec.raps))))
             self.archive_table.setItem(r, 6, QTableWidgetItem(format_bytes(rec.total_size)))
-        if hasattr(self, "archive_summary_label") and self.archive_dir_input.text().strip():
+        if hasattr(self, "archive_summary_label") and self.smb_host_input.text().strip() and self.smb_share_input.text().strip():
             self.archive_summary_label.setText(f"{len(filtered)}/{len(self._archive_bundles)} archived — {format_bytes(total_sz)}")
 
     def _start_archive_transfer(self, selected_only: bool) -> None:
@@ -1205,33 +1303,31 @@ class MainWindow(QMainWindow):
         if not bundles:
             QMessageBox.information(self, "Nothing Staged", "No staged game bundles selected to archive.")
             return
-        arch_str = self.archive_dir_input.text().strip()
-        if not arch_str:
+        target = self._current_smb_target(persist=True)
+        if not target.is_configured:
             QMessageBox.information(
                 self,
-                "SMB Archive Path Not Set",
-                "Set your mounted SMB Archive folder (e.g. /mnt/drive4/ps3/PKGi) first.",
+                "SMB Target Not Configured",
+                "Enter your SMB Host (e.g. 192.168.1.2), Share (e.g. drive4), and credentials first.",
             )
             return
-        arch_path = Path(arch_str)
         move_mode = self.archive_move_cb.isChecked()
-        self.settings.archive_dir = arch_str
         self.settings.archive_move_files = move_mode
         self.settings.save()
 
         self.btn_archive_sel.setEnabled(False)
         self.btn_archive_all.setEnabled(False)
-        verb = "Moving" if move_mode else "Copying"
-        self.transfer_log.appendPlainText(f"{verb} {len(bundles)} bundle(s) -> {arch_path} ...")
+        verb = "Moving" if move_mode else "Uploading"
+        self.transfer_log.appendPlainText(f"{verb} {len(bundles)} bundle(s) over SMB -> {target.display_uri} ...")
 
         def _worker():
             archived_count = 0
             logs: list[str] = []
+            client = SmbArchiveClient(target)
             for rec in bundles:
                 try:
-                    dest = archive_bundle(
+                    dest = client.upload_bundle(
                         rec.bundle_dir,
-                        arch_path,
                         move=move_mode,
                         progress_cb=lambda msg, cur, tot: self.signals.archive_progress.emit(msg, cur, tot),
                     )
@@ -1280,10 +1376,51 @@ class MainWindow(QMainWindow):
         if not bundles:
             QMessageBox.information(self, "No Archive Selection", "Select one or more archived games to push to PS3 FTP.")
             return
-        files: list[StagedFile] = []
-        for rec in bundles:
-            files.extend(scan_bundle_files(rec.bundle_dir))
-        self._push_ftp_files(files)
+        target = self._current_smb_target(persist=True)
+        if not target.is_configured:
+            QMessageBox.information(self, "SMB Not Configured", "Enter SMB Host and Share first.")
+            return
+        host = self.ftp_host_input.text().strip()
+        port = self.ftp_port_input.value()
+        user = self.ftp_user_input.text().strip()
+        pwd = self.ftp_pass_input.text()
+        pkg_dir = self.ftp_pkg_dir_input.text().strip() or "/dev_hdd0/packages"
+        rap_dir = self.ftp_rap_dir_input.text().strip() or "/dev_hdd0/exdata"
+        notify = self.ftp_notify_cb.isChecked()
+
+        self._ftp_cancel.clear()
+        self.btn_ftp_push_sel.setEnabled(False)
+        self.btn_ftp_push_all.setEnabled(False)
+        self.transfer_log.appendPlainText(
+            f"Streaming {len(bundles)} archived bundle(s) from {target.display_uri} -> PS3 FTP {host}:{port}..."
+        )
+
+        def _worker():
+            try:
+                client = SmbArchiveClient(target)
+                files: list[StagedFile] = []
+                for rec in bundles:
+                    files.extend(client.scan_remote_bundle_files(rec.folder_name))
+                if not files:
+                    self.signals.ftp_done.emit(0, ["No PKG/RAP files found in selected SMB archive bundle(s)."])
+                    return
+                uploaded, logs = PS3FtpTransfer.push_files(
+                    host,
+                    port,
+                    user,
+                    pwd,
+                    files,
+                    packages_dir=pkg_dir,
+                    exdata_dir=rap_dir,
+                    progress_cb=lambda m, sent, tot, spd: self.signals.ftp_progress.emit(m, sent, tot, spd),
+                    cancel_event=self._ftp_cancel,
+                    webman_notify=notify,
+                )
+            except Exception as exc:
+                uploaded, logs = 0, [f"SMB->FTP error: {exc}"]
+            self.signals.ftp_done.emit(uploaded, logs)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _push_ftp(self, selected_only: bool) -> None:
         bundles = self._selected_staged_bundles() if selected_only else list(self._staged_bundles)
@@ -1388,8 +1525,12 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         self.settings.pkgi_dir = self.set_db_dir.text().strip() or self.settings.pkgi_dir
         self.settings.staging_dir = self.set_staging_dir.text().strip() or self.settings.staging_dir
-        self.settings.archive_dir = self.set_archive_dir.text().strip()
-        self.archive_dir_input.setText(self.settings.archive_dir)
+        self.settings.smb_host = self.set_smb_host.text().strip()
+        self.settings.smb_share = self.set_smb_share.text().strip()
+        self.settings.smb_path = self.set_smb_path.text().strip()
+        self.smb_host_input.setText(self.settings.smb_host)
+        self.smb_share_input.setText(self.settings.smb_share)
+        self.smb_path_input.setText(self.settings.smb_path)
         self.settings.rpcs3_games_yml = self.set_rpcs3_yml.text().strip()
         self.settings.download_engine = self.set_engine_combo.currentData()
         self.settings.connections_per_file = self.set_connections.value()
