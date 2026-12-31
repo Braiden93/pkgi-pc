@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ftplib
 import http.server
+import io
 import os
 import re
 import shutil
@@ -223,6 +224,111 @@ class PS3FtpTransfer:
         if webman_notify and uploaded > 0:
             PS3FtpTransfer.send_webman_notify(host, f"PKGi-PC: {uploaded} file(s) transferred!")
         return uploaded, logs
+
+    @staticmethod
+    def _build_mirror_config_text(existing_text: str, mirror_url: str) -> str:
+        """Strip existing url/url_* lines and prepend our LAN PKGi mirror URL while keeping user prefs."""
+        kept_lines: list[str] = []
+        for raw in (existing_text or "").splitlines():
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            low = stripped.lower()
+            if low.startswith("url ") or low.startswith("url_") or low.startswith("# pkgi-pc mirror"):
+                continue
+            kept_lines.append(stripped)
+        header = [
+            "# PKGi-PC Mirror config (original backed up to config.txt.pkgi_pc.bak)",
+            f"url {mirror_url.strip()}",
+        ]
+        return "\n".join(header + kept_lines) + "\n"
+
+    @staticmethod
+    def apply_pkgi_mirror_config(
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        mirror_url: str,
+        pkgi_usrdir: str = "/dev_hdd0/game/NP00PKGI3/USRDIR",
+        webman_notify: bool = True,
+        timeout: int = 10,
+    ) -> tuple[bool, str]:
+        """Connect to PS3 FTP, back up existing PKGi config.txt once, and point PKGi to our LAN mirror."""
+        if not host.strip():
+            return False, "Enter your PS3 IP address first."
+        if not mirror_url.strip():
+            return False, "Start the Local Mirror or connect to Remote Server first so a mirror URL is available."
+
+        cfg_name = "config.txt"
+        bak_name = "config.txt.pkgi_pc.bak"
+        try:
+            with ftplib.FTP() as ftp:
+                ftp.connect(host.strip(), int(port or 21), timeout=timeout)
+                ftp.login(user.strip() or "anonymous", password or "")
+                ftp.set_pasv(True)
+                ftp.cwd(pkgi_usrdir)
+
+                def _download_bytes(name: str) -> Optional[bytes]:
+                    buf = io.BytesIO()
+                    try:
+                        ftp.retrbinary(f"RETR {name}", buf.write)
+                        return buf.getvalue()
+                    except ftplib.error_perm:
+                        return None
+
+                existing_bytes = _download_bytes(cfg_name)
+                bak_exists = _download_bytes(bak_name) is not None
+                backed_up = False
+                if existing_bytes is not None and not bak_exists:
+                    ftp.storbinary(f"STOR {bak_name}", io.BytesIO(existing_bytes))
+                    backed_up = True
+
+                existing_text = existing_bytes.decode("utf-8", errors="replace") if existing_bytes else ""
+                new_text = PS3FtpTransfer._build_mirror_config_text(existing_text, mirror_url)
+                ftp.storbinary(f"STOR {cfg_name}", io.BytesIO(new_text.encode("utf-8")))
+
+            if webman_notify:
+                PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: LAN Mirror active! Open PKGi and press Refresh.")
+            bak_note = " (original backed up to config.txt.pkgi_pc.bak)" if backed_up else " (existing backup preserved)"
+            return True, f"Updated {pkgi_usrdir}/config.txt -> {mirror_url}{bak_note}"
+        except Exception as exc:
+            return False, f"PS3 FTP config update failed: {exc}"
+
+    @staticmethod
+    def restore_pkgi_config(
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        pkgi_usrdir: str = "/dev_hdd0/game/NP00PKGI3/USRDIR",
+        webman_notify: bool = True,
+        timeout: int = 10,
+    ) -> tuple[bool, str]:
+        """Restore config.txt.pkgi_pc.bak back to config.txt on the PS3 over FTP."""
+        if not host.strip():
+            return False, "Enter your PS3 IP address first."
+        cfg_name = "config.txt"
+        bak_name = "config.txt.pkgi_pc.bak"
+        try:
+            with ftplib.FTP() as ftp:
+                ftp.connect(host.strip(), int(port or 21), timeout=timeout)
+                ftp.login(user.strip() or "anonymous", password or "")
+                ftp.set_pasv(True)
+                ftp.cwd(pkgi_usrdir)
+
+                buf = io.BytesIO()
+                try:
+                    ftp.retrbinary(f"RETR {bak_name}", buf.write)
+                except ftplib.error_perm:
+                    return False, f"No backup found at {pkgi_usrdir}/{bak_name}."
+                ftp.storbinary(f"STOR {cfg_name}", io.BytesIO(buf.getvalue()))
+
+            if webman_notify:
+                PS3FtpTransfer.send_webman_notify(host.strip(), "PKGi-PC: Original PKGi config.txt restored!")
+            return True, f"Restored {pkgi_usrdir}/config.txt from backup."
+        except Exception as exc:
+            return False, f"PS3 FTP restore failed: {exc}"
 
 
 def get_lan_ip() -> str:

@@ -93,6 +93,7 @@ class _BridgeSignals(QObject):
     remote_queue_done = Signal(list, dict)
     remote_library_done = Signal(list, str, str)
     remote_action_done = Signal(str)
+    ps3_config_done = Signal(bool, str)
 
 
 class MainWindow(QMainWindow):
@@ -129,6 +130,7 @@ class MainWindow(QMainWindow):
         self.signals.remote_queue_done.connect(self._on_remote_queue_done)
         self.signals.remote_library_done.connect(self._on_remote_library_done)
         self.signals.remote_action_done.connect(self._on_remote_action_done)
+        self.signals.ps3_config_done.connect(self._on_ps3_config_done)
 
         self.downloader = DownloadManager(
             staging_dir=self.staging_dir,
@@ -543,8 +545,41 @@ class MainWindow(QMainWindow):
         url_form.addRow("PS3 PKGi config.txt:", cfg_row)
         lan_layout.addLayout(url_form)
 
+        # 1-click PS3 FTP config.txt swap / restore
+        ps3_swap_row = QHBoxLayout()
+        ps3_swap_row.addWidget(QLabel("PS3 FTP Auto-Config:"))
+        self.ps3_ip_input = QLineEdit(self.settings.ps3_ftp_host)
+        self.ps3_ip_input.setPlaceholderText("PS3 IP (e.g. 192.168.1.50)")
+        ps3_swap_row.addWidget(self.ps3_ip_input, stretch=2)
+
+        self.ps3_port_input = QSpinBox()
+        self.ps3_port_input.setRange(1, 65535)
+        self.ps3_port_input.setValue(self.settings.ps3_ftp_port)
+        ps3_swap_row.addWidget(self.ps3_port_input)
+
+        self.ps3_user_input = QLineEdit(self.settings.ps3_ftp_user)
+        self.ps3_user_input.setPlaceholderText("anonymous")
+        self.ps3_user_input.setMaximumWidth(100)
+        ps3_swap_row.addWidget(self.ps3_user_input)
+
+        self.ps3_pass_input = QLineEdit(self.settings.ps3_ftp_password)
+        self.ps3_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ps3_pass_input.setPlaceholderText("pass")
+        self.ps3_pass_input.setMaximumWidth(90)
+        ps3_swap_row.addWidget(self.ps3_pass_input)
+
+        self.btn_ps3_apply_mirror = QPushButton("Switch PS3 -> This Mirror")
+        self.btn_ps3_apply_mirror.setObjectName("primaryButton")
+        self.btn_ps3_apply_mirror.clicked.connect(self._apply_mirror_to_ps3)
+        ps3_swap_row.addWidget(self.btn_ps3_apply_mirror)
+
+        self.btn_ps3_restore_cfg = QPushButton("Restore Original")
+        self.btn_ps3_restore_cfg.clicked.connect(self._restore_ps3_config)
+        ps3_swap_row.addWidget(self.btn_ps3_restore_cfg)
+        lan_layout.addLayout(ps3_swap_row)
+
         splitter.addWidget(lan_box)
-        splitter.setSizes([460, 220])
+        splitter.setSizes([430, 250])
         self.tabs.addTab(tab, "My Library")
 
     # ------------------------------------------------------------------ #
@@ -1716,6 +1751,78 @@ class MainWindow(QMainWindow):
         self.lan_url_display.setText(f"{base_url}/pkgi.txt")
         self.lan_config_line.setText(f"url {base_url}/pkgi.txt")
         self._set_status(f"Local PKGi mirror listening at {base_url}/pkgi.txt")
+
+    def _apply_mirror_to_ps3(self) -> None:
+        mirror_url = self.lan_url_display.text().strip()
+        if not mirror_url:
+            QMessageBox.information(
+                self,
+                "Mirror Not Active",
+                "Start the Local Mirror or switch to Remote Server first so there is a pkgi.txt URL to write to the PS3.",
+            )
+            return
+        host = self.ps3_ip_input.text().strip()
+        port = self.ps3_port_input.value()
+        user = self.ps3_user_input.text().strip() or "anonymous"
+        pwd = self.ps3_pass_input.text()
+        self.settings.ps3_ftp_host = host
+        self.settings.ps3_ftp_port = port
+        self.settings.ps3_ftp_user = user
+        self.settings.ps3_ftp_password = pwd
+        self.settings.save()
+
+        self.btn_ps3_apply_mirror.setEnabled(False)
+        self.btn_ps3_restore_cfg.setEnabled(False)
+        self._set_status(f"Updating PS3 PKGi config.txt at {host}:{port} -> {mirror_url}...")
+
+        def _worker():
+            ok, msg = PS3FtpTransfer.apply_pkgi_mirror_config(
+                host=host,
+                port=port,
+                user=user,
+                password=pwd,
+                mirror_url=mirror_url,
+                webman_notify=self.settings.webman_notify,
+            )
+            self.signals.ps3_config_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _restore_ps3_config(self) -> None:
+        host = self.ps3_ip_input.text().strip()
+        port = self.ps3_port_input.value()
+        user = self.ps3_user_input.text().strip() or "anonymous"
+        pwd = self.ps3_pass_input.text()
+        self.settings.ps3_ftp_host = host
+        self.settings.ps3_ftp_port = port
+        self.settings.ps3_ftp_user = user
+        self.settings.ps3_ftp_password = pwd
+        self.settings.save()
+
+        self.btn_ps3_apply_mirror.setEnabled(False)
+        self.btn_ps3_restore_cfg.setEnabled(False)
+        self._set_status(f"Restoring original PS3 PKGi config.txt on {host}:{port}...")
+
+        def _worker():
+            ok, msg = PS3FtpTransfer.restore_pkgi_config(
+                host=host,
+                port=port,
+                user=user,
+                password=pwd,
+                webman_notify=self.settings.webman_notify,
+            )
+            self.signals.ps3_config_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ps3_config_done(self, ok: bool, msg: str) -> None:
+        self.btn_ps3_apply_mirror.setEnabled(True)
+        self.btn_ps3_restore_cfg.setEnabled(True)
+        self._set_status(msg)
+        if ok:
+            QMessageBox.information(self, "PS3 PKGi Configured", msg)
+        else:
+            QMessageBox.warning(self, "PS3 FTP Error", msg)
 
     # ------------------------------------------------------------------ #
     # Settings Actions
