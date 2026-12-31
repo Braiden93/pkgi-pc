@@ -1301,7 +1301,14 @@ class MainWindow(QMainWindow):
     def _seed_sample_if_empty(self) -> None:
         if any(self.db_dir.glob("*.txt")) or any(self.db_dir.glob("*.tsv")):
             return
-        sample_src = Path(__file__).resolve().parent.parent.parent / "sample_data"
+        import sys
+
+        meipass = getattr(sys, "_MEIPASS", None)
+        sample_src = (
+            (Path(meipass) / "sample_data")
+            if meipass
+            else (Path(__file__).resolve().parent.parent.parent / "sample_data")
+        )
         if sample_src.exists():
             for f in sample_src.iterdir():
                 if f.is_file():
