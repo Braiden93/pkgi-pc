@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QTableView,
     QTableWidget,
@@ -116,6 +117,8 @@ class MainWindow(QMainWindow):
         self.lan_server = LanHttpServer(self.staging_dir, port=self.settings.lan_server_port)
         self._staged_bundles: list[BundleRecord] = []
         self._filtered_library_bundles: list[BundleRecord] = []
+        self._local_smb_bundles: list[BundleRecord] = []
+        self._filtered_smb_local_bundles: list[BundleRecord] = []
         self._archive_bundles: list[BundleRecord] = []
         self._filtered_archive_bundles: list[BundleRecord] = []
         self._pysn_items: list[CatalogItem] = []
@@ -167,6 +170,7 @@ class MainWindow(QMainWindow):
         self.reload_catalog()
         self._apply_backend_mode_ui()
         self.refresh_staged_files()
+        self._refresh_smb_local_bundles()
         self.refresh_archive_index()
 
         # Periodic aggregate stats refresh (every 400ms) + remote queue polling (every 1200ms)
@@ -867,7 +871,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
-    # Page 4: SMB Archive (Optional Standalone View)
+    # Page 4: SMB Archive (Dual-Pane: Local Library <-> Remote SMB Share)
     # ------------------------------------------------------------------ #
     def _build_smb_archive_tab(self) -> None:
         page = QWidget()
@@ -875,15 +879,10 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(22, 18, 22, 16)
         layout.setSpacing(12)
 
-        hdr_row, title_row = self._make_page_header(
+        hdr_row, _ = self._make_page_header(
             "SMB Archive",
-            "Direct SMB2/SMB3 share browser — no OS mount required",
+            "Direct SMB2/SMB3 dual-pane sync — select local games on the left to upload directly to your share",
         )
-        self.archive_summary_label = QLabel("Not connected")
-        self.archive_summary_label.setObjectName("countPill")
-        title_row.addWidget(self.archive_summary_label)
-        title_row.addStretch()
-
         self.btn_smb_test = QPushButton("Test SMB")
         self.btn_smb_test.setObjectName("ghostButton")
         self.btn_smb_test.clicked.connect(self._test_smb_connection)
@@ -902,23 +901,22 @@ class MainWindow(QMainWindow):
 
         self.smb_remote_notice = QLabel(
             "Remote Backend Mode is active — your Remote Server's My Library IS your archive. "
-            "Use this page only if you also want to browse or sync a separate SMB share."
+            "Use this page only if you also want to browse or sync local PC bundles to a separate SMB share."
         )
         self.smb_remote_notice.setObjectName("noticeBanner")
         self.smb_remote_notice.setWordWrap(True)
         self.smb_remote_notice.setVisible(False)
         layout.addWidget(self.smb_remote_notice)
 
+        # Compact SMB connection strip
         conn_card = QFrame()
         conn_card.setObjectName("card")
-        cc_layout = QVBoxLayout(conn_card)
-        cc_layout.setContentsMargins(14, 12, 14, 12)
-        cc_layout.setSpacing(8)
-
-        smb_row1 = QHBoxLayout()
+        smb_row1 = QHBoxLayout(conn_card)
+        smb_row1.setContentsMargins(14, 10, 14, 10)
         smb_row1.setSpacing(8)
+
         self.smb_host_input = QLineEdit(self.settings.smb_host)
-        self.smb_host_input.setPlaceholderText("Host (e.g. 192.168.1.2 or smb://host/share/path)")
+        self.smb_host_input.setPlaceholderText("Host (192.168.1.2 or smb://host/share/path)")
         smb_row1.addWidget(self.smb_host_input, stretch=3)
 
         self.smb_port_input = QSpinBox()
@@ -937,51 +935,124 @@ class MainWindow(QMainWindow):
 
         self.smb_user_input = QLineEdit(self.settings.smb_username)
         self.smb_user_input.setPlaceholderText("User")
-        self.smb_user_input.setMaximumWidth(110)
+        self.smb_user_input.setMaximumWidth(105)
         smb_row1.addWidget(self.smb_user_input)
 
         self.smb_pass_input = QLineEdit(self.settings.smb_password)
         self.smb_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.smb_pass_input.setPlaceholderText("Pass")
-        self.smb_pass_input.setMaximumWidth(110)
+        self.smb_pass_input.setMaximumWidth(105)
         smb_row1.addWidget(self.smb_pass_input)
-        cc_layout.addLayout(smb_row1)
+        layout.addWidget(conn_card)
 
-        smb_push_row = QHBoxLayout()
-        smb_push_row.setSpacing(10)
-        self.archive_search_input = QLineEdit()
-        self.archive_search_input.setPlaceholderText("Filter SMB archive by game name, Title ID, region, or update...")
-        self.archive_search_input.setClearButtonEnabled(True)
-        self.archive_search_input.textChanged.connect(self._render_archive_table)
-        smb_push_row.addWidget(self.archive_search_input, stretch=1)
+        # Dual-pane splitter: Left = Local Library (this PC), Right = Remote SMB Archive
+        dual = QSplitter(Qt.Orientation.Horizontal)
+        dual.setHandleWidth(10)
 
+        # Left pane: Local Library
+        local_card = QFrame()
+        local_card.setObjectName("card")
+        lc_layout = QVBoxLayout(local_card)
+        lc_layout.setContentsMargins(14, 12, 14, 12)
+        lc_layout.setSpacing(8)
+
+        lc_hdr = QHBoxLayout()
+        lc_hdr.setSpacing(8)
+        lc_title = QLabel("Local Library (This PC)")
+        lc_title.setObjectName("sectionTitle")
+        lc_hdr.addWidget(lc_title)
+        self.smb_local_summary = QLabel("0 games")
+        self.smb_local_summary.setObjectName("countPill")
+        lc_hdr.addWidget(self.smb_local_summary)
+        lc_hdr.addStretch()
+        btn_ref_local = QPushButton("Refresh")
+        btn_ref_local.setObjectName("ghostButton")
+        btn_ref_local.setIcon(svg_icon("refresh", "#94a3b8", "#ffffff", 13))
+        btn_ref_local.clicked.connect(self._refresh_smb_local_bundles)
+        lc_hdr.addWidget(btn_ref_local)
+        lc_layout.addLayout(lc_hdr)
+
+        self.smb_local_search_input = QLineEdit()
+        self.smb_local_search_input.setPlaceholderText("Filter local games...")
+        self.smb_local_search_input.setClearButtonEnabled(True)
+        self.smb_local_search_input.textChanged.connect(self._render_smb_local_table)
+        lc_layout.addWidget(self.smb_local_search_input)
+
+        self.smb_local_table = QTableWidget(0, 5)
+        self.smb_local_table.setHorizontalHeaderLabels(["Game", "Title ID", "PKGs", "RAPs", "Size"])
+        self._style_table(self.smb_local_table, row_height=34)
+        self.smb_local_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((1, 96), (2, 54), (3, 54), (4, 86)):
+            self.smb_local_table.setColumnWidth(col, w)
+        lc_layout.addWidget(self.smb_local_table, stretch=1)
+
+        lc_actions = QHBoxLayout()
+        lc_actions.setSpacing(8)
         self.archive_move_cb = QCheckBox("Move (delete local)")
         self.archive_move_cb.setChecked(self.settings.archive_move_files)
-        smb_push_row.addWidget(self.archive_move_cb)
+        lc_actions.addWidget(self.archive_move_cb)
+        lc_actions.addStretch()
 
         self.btn_archive_all = QPushButton("Upload All")
         self.btn_archive_all.clicked.connect(lambda: self._start_archive_transfer(selected_only=False))
-        smb_push_row.addWidget(self.btn_archive_all)
+        lc_actions.addWidget(self.btn_archive_all)
 
         self.btn_archive_sel = QPushButton("Upload Selected → SMB")
         self.btn_archive_sel.setObjectName("primaryButton")
+        self.btn_archive_sel.setIcon(svg_icon("upload", "#ffffff", "#ffffff", 14))
         self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
-        smb_push_row.addWidget(self.btn_archive_sel)
-        cc_layout.addLayout(smb_push_row)
-        layout.addWidget(conn_card)
+        lc_actions.addWidget(self.btn_archive_sel)
+        lc_layout.addLayout(lc_actions)
+        dual.addWidget(local_card)
 
-        self.archive_table = QTableWidget(0, 7)
-        self.archive_table.setHorizontalHeaderLabels(["Game", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
-        self._style_table(self.archive_table, row_height=36)
+        # Right pane: Remote SMB Archive
+        remote_card = QFrame()
+        remote_card.setObjectName("card")
+        rc_layout = QVBoxLayout(remote_card)
+        rc_layout.setContentsMargins(14, 12, 14, 12)
+        rc_layout.setSpacing(8)
+
+        rc_hdr = QHBoxLayout()
+        rc_hdr.setSpacing(8)
+        rc_title = QLabel("SMB Archive (Share)")
+        rc_title.setObjectName("sectionTitle")
+        rc_hdr.addWidget(rc_title)
+        self.archive_summary_label = QLabel("Not connected")
+        self.archive_summary_label.setObjectName("countPill")
+        rc_hdr.addWidget(self.archive_summary_label)
+        rc_hdr.addStretch()
+        rc_layout.addLayout(rc_hdr)
+
+        self.archive_search_input = QLineEdit()
+        self.archive_search_input.setPlaceholderText("Filter SMB archive...")
+        self.archive_search_input.setClearButtonEnabled(True)
+        self.archive_search_input.textChanged.connect(self._render_archive_table)
+        rc_layout.addWidget(self.archive_search_input)
+
+        self.archive_table = QTableWidget(0, 5)
+        self.archive_table.setHorizontalHeaderLabels(["Game", "Title ID", "Updates", "RAPs", "Size"])
+        self._style_table(self.archive_table, row_height=34)
         self.archive_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.archive_table, stretch=1)
+        for col, w in ((1, 96), (2, 82), (3, 54), (4, 86)):
+            self.archive_table.setColumnWidth(col, w)
+        rc_layout.addWidget(self.archive_table, stretch=1)
 
+        rc_prog_row = QHBoxLayout()
+        rc_prog_row.setSpacing(8)
+        prog_lbl = QLabel("Transfer:")
+        prog_lbl.setObjectName("mutedLabel")
+        rc_prog_row.addWidget(prog_lbl)
         self.smb_progress = QProgressBar()
-        layout.addWidget(self.smb_progress)
+        rc_prog_row.addWidget(self.smb_progress, stretch=1)
+        rc_layout.addLayout(rc_prog_row)
+        dual.addWidget(remote_card)
+
+        dual.setSizes([540, 540])
+        layout.addWidget(dual, stretch=1)
 
         self.transfer_log = QPlainTextEdit()
         self.transfer_log.setReadOnly(True)
-        self.transfer_log.setMaximumHeight(80)
+        self.transfer_log.setMaximumHeight(74)
         self.transfer_log.setPlaceholderText("SMB transfer activity log...")
         layout.addWidget(self.transfer_log)
 
@@ -1848,6 +1919,8 @@ class MainWindow(QMainWindow):
 
         self._staged_bundles = scan_bundles(self.staging_dir)
         self._render_library_table()
+        self._local_smb_bundles = list(self._staged_bundles)
+        self._render_smb_local_table()
         if self.lan_server.is_running:
             generate_lan_pkgi_manifest(self.staging_dir, self.lan_server.base_url)
 
@@ -2036,6 +2109,40 @@ class MainWindow(QMainWindow):
             self.transfer_log.appendPlainText(msg)
         self._set_status(msg)
 
+    def _refresh_smb_local_bundles(self) -> None:
+        self._local_smb_bundles = scan_bundles(self.staging_dir)
+        self._render_smb_local_table()
+
+    def _render_smb_local_table(self) -> None:
+        query = self.smb_local_search_input.text().strip().lower() if hasattr(self, "smb_local_search_input") else ""
+        filtered: list[BundleRecord] = []
+        for rec in self._local_smb_bundles:
+            if query:
+                hay = f"{rec.game_name} {rec.title_id} {rec.region} {rec.update_versions} {rec.folder_name}".lower()
+                if not all(tok in hay for tok in query.split()):
+                    continue
+            filtered.append(rec)
+        self._filtered_smb_local_bundles = filtered
+
+        if not hasattr(self, "smb_local_table"):
+            return
+        self.smb_local_table.setRowCount(0)
+        total_sz = 0
+        for rec in filtered:
+            total_sz += rec.total_size
+            r = self.smb_local_table.rowCount()
+            self.smb_local_table.insertRow(r)
+            self.smb_local_table.setItem(r, 0, QTableWidgetItem(rec.game_name))
+            self.smb_local_table.setItem(r, 1, QTableWidgetItem(rec.title_id or "-"))
+            self.smb_local_table.setItem(r, 2, QTableWidgetItem(str(len(rec.packages))))
+            self.smb_local_table.setItem(r, 3, QTableWidgetItem(str(len(rec.raps))))
+            self.smb_local_table.setItem(r, 4, QTableWidgetItem(format_bytes(rec.total_size)))
+        self.smb_local_summary.setText(f"{len(filtered)}/{len(self._local_smb_bundles)} · {format_bytes(total_sz)}")
+
+    def _selected_smb_local_bundles(self) -> list[BundleRecord]:
+        rows = sorted({idx.row() for idx in self.smb_local_table.selectionModel().selectedRows()})
+        return [self._filtered_smb_local_bundles[r] for r in rows if 0 <= r < len(self._filtered_smb_local_bundles)]
+
     def _render_archive_table(self) -> None:
         query = self.archive_search_input.text().strip().lower() if hasattr(self, "archive_search_input") else ""
         filtered: list[BundleRecord] = []
@@ -2055,18 +2162,20 @@ class MainWindow(QMainWindow):
             self.archive_table.insertRow(r)
             self.archive_table.setItem(r, 0, QTableWidgetItem(rec.game_name))
             self.archive_table.setItem(r, 1, QTableWidgetItem(rec.title_id or "-"))
-            self.archive_table.setItem(r, 2, QTableWidgetItem(rec.region))
-            self.archive_table.setItem(r, 3, QTableWidgetItem(str(len(rec.packages))))
-            self.archive_table.setItem(r, 4, QTableWidgetItem(rec.update_versions))
-            self.archive_table.setItem(r, 5, QTableWidgetItem(str(len(rec.raps))))
-            self.archive_table.setItem(r, 6, QTableWidgetItem(format_bytes(rec.total_size)))
+            self.archive_table.setItem(r, 2, QTableWidgetItem(rec.update_versions))
+            self.archive_table.setItem(r, 3, QTableWidgetItem(str(len(rec.raps))))
+            self.archive_table.setItem(r, 4, QTableWidgetItem(format_bytes(rec.total_size)))
         if hasattr(self, "archive_summary_label") and self.smb_host_input.text().strip() and self.smb_share_input.text().strip():
-            self.archive_summary_label.setText(f"{len(filtered)}/{len(self._archive_bundles)} archived — {format_bytes(total_sz)}")
+            self.archive_summary_label.setText(f"{len(filtered)}/{len(self._archive_bundles)} · {format_bytes(total_sz)}")
 
     def _start_archive_transfer(self, selected_only: bool) -> None:
-        bundles = self._selected_staged_bundles() if selected_only else list(self._staged_bundles)
+        bundles = self._selected_smb_local_bundles() if selected_only else list(self._local_smb_bundles)
         if not bundles:
-            QMessageBox.information(self, "Nothing Staged", "No staged game bundles selected to archive.")
+            QMessageBox.information(
+                self,
+                "No Local Games Selected",
+                "Select one or more games from the Local Library (left table) to upload to SMB.",
+            )
             return
         target = self._current_smb_target(persist=True)
         if not target.is_configured:
@@ -2116,6 +2225,7 @@ class MainWindow(QMainWindow):
         for ln in logs:
             self.transfer_log.appendPlainText(ln)
         self.refresh_staged_files()
+        self._refresh_smb_local_bundles()
         self.refresh_archive_index()
         self._set_status(f"SMB archive transfer complete: {count} bundle(s) synced & index.json updated.")
 
@@ -2397,6 +2507,7 @@ class MainWindow(QMainWindow):
         self._apply_backend_mode_ui()
         self.reload_catalog()
         self.refresh_staged_files()
+        self._refresh_smb_local_bundles()
         self.refresh_archive_index()
         if self._is_remote_mode():
             self._poll_remote_queue()
