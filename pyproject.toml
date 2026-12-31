@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pkgi-pc"
+version = "0.1.0"
+description = "Standalone PC desktop GUI inspired by PKGi PS3 with PySN official update/firmware lookups and PS3 LAN staging"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.7",
+    "requests>=2.31",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+pkgi-pc = "run:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+

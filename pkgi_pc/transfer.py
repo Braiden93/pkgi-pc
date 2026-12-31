@@ -1,0 +1,360 @@
+"""PS3 staging scanner, USB exporter, FTP pusher (webMAN/multiMAN), and LAN HTTP server."""
+
+from __future__ import annotations
+
+import ftplib
+import http.server
+import os
+import re
+import shutil
+import socket
+import socketserver
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+from urllib.parse import quote
+
+import requests
+
+FAT32_MAX_BYTES = 4 * 1024 * 1024 * 1024 - 1  # 4 GiB - 1 byte
+
+
+@dataclass
+class StagedFile:
+    path: Path
+    rel_path: str
+    kind: str  # "PKG", "RAP", "FIRMWARE", "OTHER"
+    size: int
+    exceeds_fat32: bool
+
+
+def scan_staged_files(staging_dir: Path) -> list[StagedFile]:
+    """List all staged .pkg, .rap, and .pup files under staging_dir."""
+    root = Path(staging_dir)
+    if not root.exists():
+        return []
+    out: list[StagedFile] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        if p.name.endswith((".part", ".merging")):
+            continue
+        low = p.suffix.lower()
+        if low == ".pkg":
+            kind = "PKG"
+        elif low == ".rap":
+            kind = "RAP"
+        elif low == ".pup":
+            kind = "FIRMWARE"
+        else:
+            continue
+        size = p.stat().st_size
+        out.append(
+            StagedFile(
+                path=p,
+                rel_path=str(p.relative_to(root)),
+                kind=kind,
+                size=size,
+                exceeds_fat32=size > FAT32_MAX_BYTES,
+            )
+        )
+    return out
+
+
+def export_to_usb(
+    staged_files: list[StagedFile],
+    usb_root: Path,
+    progress_cb: Optional[Callable[[str, int, int], None]] = None,
+) -> tuple[int, list[str]]:
+    """Copy staged files to a USB drive using PS3-compatible folder layout.
+
+    Returns (copied_count, warnings_or_errors).
+    """
+    usb = Path(usb_root)
+    copied = 0
+    messages: list[str] = []
+    total_files = len(staged_files)
+
+    for idx, sf in enumerate(staged_files, start=1):
+        if sf.kind == "PKG":
+            dest = usb / "packages" / sf.path.name
+            if sf.exceeds_fat32:
+                messages.append(f"Warning: {sf.path.name} exceeds 4 GiB (FAT32 limit — use NTFS/exFAT or FTP/LAN instead).")
+        elif sf.kind == "RAP":
+            dest = usb / "exdata" / sf.path.name
+        elif sf.kind == "FIRMWARE":
+            dest = usb / "PS3" / "UPDATE" / "PS3UPDAT.PUP"
+        else:
+            dest = usb / sf.path.name
+
+        if progress_cb:
+            progress_cb(f"Copying {sf.path.name} ({idx}/{total_files})...", idx - 1, total_files)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sf.path, dest)
+            copied += 1
+        except Exception as exc:
+            messages.append(f"Failed to copy {sf.path.name}: {exc}")
+
+    if progress_cb:
+        progress_cb(f"USB export complete ({copied}/{total_files}).", total_files, total_files)
+    return copied, messages
+
+
+class PS3FtpTransfer:
+    """Direct FTP push to a PS3 running webMAN MOD / multiMAN / Rebug / HEN FTP."""
+
+    @staticmethod
+    def test_connection(host: str, port: int = 21, user: str = "anonymous", password: str = "", timeout: int = 8) -> tuple[bool, str]:
+        try:
+            with ftplib.FTP() as ftp:
+                ftp.connect(host, port, timeout=timeout)
+                ftp.login(user or "anonymous", password or "")
+                welcome = ftp.getwelcome()
+                return True, f"Connected to {host}:{port} — {welcome}"
+        except Exception as exc:
+            return False, f"FTP connection failed: {exc}"
+
+    @staticmethod
+    def send_webman_notify(host: str, message: str, timeout: int = 3) -> bool:
+        """Send an optional on-screen notification to a PS3 running webMAN MOD."""
+        try:
+            url = f"http://{host}/popup.ps3?{quote(message)}"
+            resp = requests.get(url, timeout=timeout)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    @staticmethod
+    def push_files(
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        files: list[StagedFile],
+        packages_dir: str = "/dev_hdd0/packages",
+        exdata_dir: str = "/dev_hdd0/exdata",
+        progress_cb: Optional[Callable[[str, int, int, float], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        webman_notify: bool = True,
+    ) -> tuple[int, list[str]]:
+        """Upload staged PKG/RAP files to PS3 over FTP with live speed and skip-if-same-size."""
+        uploaded = 0
+        logs: list[str] = []
+        total_bytes = sum(f.size for f in files)
+        sent_total = 0
+
+        with ftplib.FTP() as ftp:
+            ftp.connect(host, port, timeout=15)
+            ftp.login(user or "anonymous", password or "")
+            ftp.set_pasv(True)
+
+            def _ensure_remote_dir(path_str: str) -> None:
+                try:
+                    ftp.cwd(path_str)
+                except ftplib.error_perm:
+                    parts = [p for p in path_str.split("/") if p]
+                    cur = ""
+                    for p in parts:
+                        cur += "/" + p
+                        try:
+                            ftp.cwd(cur)
+                        except ftplib.error_perm:
+                            try:
+                                ftp.mkd(cur)
+                            except ftplib.error_perm:
+                                pass
+                            ftp.cwd(cur)
+
+            for sf in files:
+                if cancel_event and cancel_event.is_set():
+                    logs.append("Transfer cancelled by user.")
+                    break
+
+                if sf.kind == "RAP":
+                    remote_dir = exdata_dir
+                elif sf.kind == "PKG":
+                    remote_dir = packages_dir
+                else:
+                    logs.append(f"Skipped {sf.path.name} (firmware PUP should be installed via USB PS3/UPDATE/PS3UPDAT.PUP).")
+                    sent_total += sf.size
+                    continue
+
+                _ensure_remote_dir(remote_dir)
+                remote_name = sf.path.name
+
+                # Skip if remote file exists with identical size
+                try:
+                    remote_size = ftp.size(remote_name)
+                    if remote_size == sf.size:
+                        logs.append(f"Skipped {remote_name} (already on PS3 with matching size).")
+                        sent_total += sf.size
+                        uploaded += 1
+                        if progress_cb:
+                            progress_cb(f"Skipped {remote_name}", sent_total, total_bytes, 0.0)
+                        continue
+                except Exception:
+                    pass
+
+                start_t = time.monotonic()
+                file_sent = 0
+
+                def _cb(block: bytes) -> None:
+                    nonlocal file_sent, sent_total
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("Cancelled")
+                    n = len(block)
+                    file_sent += n
+                    sent_total += n
+                    elapsed = max(0.05, time.monotonic() - start_t)
+                    if progress_cb:
+                        progress_cb(f"Uploading {remote_name}", sent_total, total_bytes, file_sent / elapsed)
+
+                with sf.path.open("rb") as fh:
+                    ftp.storbinary(f"STOR {remote_name}", fh, blocksize=262144, callback=_cb)
+
+                uploaded += 1
+                logs.append(f"Uploaded {remote_name} -> {remote_dir}/{remote_name}")
+
+        if webman_notify and uploaded > 0:
+            PS3FtpTransfer.send_webman_notify(host, f"PKGi-PC: {uploaded} file(s) transferred!")
+        return uploaded, logs
+
+
+def get_lan_ip() -> str:
+    """Detect the primary local LAN IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
+def generate_lan_pkgi_manifest(staging_dir: Path, base_url: str) -> Path:
+    """Generate a local pkgi.txt inside staging_dir pointing to the PC LAN HTTP server."""
+    staged = scan_staged_files(staging_dir)
+    rap_map: dict[str, str] = {}
+    for sf in staged:
+        if sf.kind == "RAP":
+            raw = sf.path.read_bytes()
+            if len(raw) == 16:
+                rap_map[sf.path.stem] = raw.hex().upper()
+
+    lines: list[str] = []
+    for idx, sf in enumerate(staged):
+        if sf.kind != "PKG":
+            continue
+        stem = sf.path.stem
+        rap_hex = rap_map.get(stem, "")
+        url_path = "/".join(quote(part) for part in Path(sf.rel_path).parts)
+        pkg_url = f"{base_url.rstrip('/')}/{url_path}"
+        cid = stem if "-" in stem else f"UP0000-LOCAL{idx:04d}_00-0000000000000000"
+        lines.append(f"{cid},1,{stem},Local LAN staged package,{rap_hex},{pkg_url},{sf.size},")
+
+    manifest_path = staging_dir / "pkgi.txt"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return manifest_path
+
+
+class _RangeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+    """SimpleHTTPRequestHandler with HTTP Range support for PS3 resumable LAN pulls."""
+
+    def send_head(self):
+        range_header = self.headers.get("Range")
+        if not range_header:
+            return super().send_head()
+
+        path = self.translate_path(self.path)
+        if not os.path.isfile(path):
+            return super().send_head()
+
+        m = re.match(r"bytes=(\d+)-(\d*)", range_header)
+        if not m:
+            return super().send_head()
+
+        file_size = os.path.getsize(path)
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else file_size - 1
+        if start >= file_size:
+            self.send_error(416, "Requested Range Not Satisfiable")
+            return None
+        end = min(end, file_size - 1)
+        length = end - start + 1
+
+        f = open(path, "rb")
+        f.seek(start)
+        self.send_response(206)
+        self.send_header("Content-type", self.guess_type(path))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.send_header("Content-Length", str(length))
+        self.end_headers()
+        self._range_remaining = length
+        return f
+
+    def copyfile(self, source, outputfile):
+        remaining = getattr(self, "_range_remaining", None)
+        if remaining is None:
+            return super().copyfile(source, outputfile)
+        self._range_remaining = None
+        bufsize = 262144
+        while remaining > 0:
+            chunk = source.read(min(bufsize, remaining))
+            if not chunk:
+                break
+            outputfile.write(chunk)
+            remaining -= len(chunk)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class LanHttpServer:
+    """Background LAN HTTP server serving the staging directory + auto-generated pkgi.txt."""
+
+    def __init__(self, staging_dir: Path, port: int = 8088) -> None:
+        self.staging_dir = Path(staging_dir)
+        self.port = port
+        self._server: Optional[_ThreadedHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{get_lan_ip()}:{self.port}"
+
+    def start(self) -> str:
+        if self._server is not None:
+            return self.base_url
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        generate_lan_pkgi_manifest(self.staging_dir, self.base_url)
+
+        directory = str(self.staging_dir)
+
+        class _BoundHandler(_RangeHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=directory, **kwargs)
+
+        self._server = _ThreadedHTTPServer(("0.0.0.0", self.port), _BoundHandler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="pkgi-lan-http")
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+            self._thread = None

@@ -1,0 +1,3 @@
+UP0001-NP00PKGI3_00-0000000000000000,8,PKGi PS3 (Homebrew),On-console PKG downloader by bucanero,,https://github.com/bucanero/pkgi-ps3/releases/latest/download/pkgi-ps3.pkg,0,
+UP0001-NP00APOLLO_00-0000000000000000,8,Apollo Save Tool PS3,Save game manager & patcher by bucanero,,https://github.com/bucanero/apollo-ps3/releases/latest/download/apollo-ps3.pkg,0,
+UP0001-BLUS30001_00-0000000000000000,1,Sample PS3 Title (Test Update Lookup),Right-click -> Check Official Updates (PySN) to test Sony XML lookup,,https://example.invalid/sample.pkg,1048576,

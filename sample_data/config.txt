@@ -1,0 +1,10 @@
+# PKGi-PC config.txt (compatible with bucanero/pkgi-ps3)
+# Add your online DB URLs below or via the "DB Sources (config.txt)" button in the GUI:
+# url https://example.com/pkgi.txt
+# url_games https://example.com/pkgi_games.txt
+# url_dlcs https://example.com/pkgi_dlcs.txt
+language en
+content 0
+sort name
+order asc
+filter ASA,EUR,JPN,USA
