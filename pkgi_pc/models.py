@@ -155,6 +155,52 @@ class CatalogItem:
         label = " ".join([base_name] + suffix_parts)
         return f"{sanitize_filename(label)}.pkg"
 
+    def to_dict(self) -> dict:
+        return {
+            "content_id": self.content_id,
+            "name": self.name,
+            "url": self.url,
+            "content_type": int(self.content_type),
+            "region": self.region.value,
+            "description": self.description,
+            "rap": self.rap,
+            "size": self.size,
+            "checksum": self.checksum,
+            "hash_algorithm": self.hash_algorithm.value,
+            "source": self.source,
+            "console": self.console,
+            "version": self.version,
+            "min_fw": self.min_fw,
+            "title_id": self.title_id,
+            "split_pieces": [asdict(p) for p in self.split_pieces],
+            "filename_override": self.filename_override,
+            "staged_path": self.staged_path,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "CatalogItem":
+        pieces = [SplitPiece(**p) for p in data.get("split_pieces", [])]
+        return cls(
+            content_id=str(data.get("content_id", "")),
+            name=str(data.get("name", "")),
+            url=str(data.get("url", "")),
+            content_type=ContentType(int(data.get("content_type", 0))),
+            region=Region(data.get("region", Region.UNKNOWN.value)),
+            description=str(data.get("description", "")),
+            rap=str(data.get("rap", "")),
+            size=int(data.get("size", 0) or 0),
+            checksum=str(data.get("checksum", "")),
+            hash_algorithm=HashAlgorithm(data.get("hash_algorithm", HashAlgorithm.SHA256.value)),
+            source=str(data.get("source", "pkgi")),
+            console=str(data.get("console", "PS3")),
+            version=str(data.get("version", "")),
+            min_fw=str(data.get("min_fw", "")),
+            title_id=str(data.get("title_id", "")),
+            split_pieces=pieces,
+            filename_override=str(data.get("filename_override", "")),
+            staged_path=str(data.get("staged_path", "")),
+        )
+
 
 @dataclass
 class DownloadTask:
@@ -207,6 +253,9 @@ class AppSettings:
 
     pkgi_dir: str = ""
     staging_dir: str = ""
+    backend_mode: str = "local"  # "local" or "remote"
+    remote_server_url: str = ""
+    remote_api_token: str = ""
     archive_dir: str = ""
     archive_move_files: bool = False
     smb_host: str = ""

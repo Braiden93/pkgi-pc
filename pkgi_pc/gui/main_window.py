@@ -40,10 +40,11 @@ from PySide6.QtWidgets import (
 from .. import __app_name__, __version__
 from ..archive import (
     BundleRecord,
-    scan_bundle_files,
+    rebuild_index,
     scan_bundles,
 )
 from ..aria2_engine import find_fdm
+from ..remote_client import RemoteBackendClient
 from ..smb_archive import SmbArchiveClient, SmbTarget, parse_smb_uri
 from ..downloader import DownloadManager
 from ..models import (
@@ -84,13 +85,14 @@ class _BridgeSignals(QObject):
     db_refresh_done = Signal(dict)  # dict[key, (ok, msg)]
     db_refresh_progress = Signal(str)
     pysn_results = Signal(list, str, bool)  # items, message, auto_merge
-    ftp_progress = Signal(str, int, int, float)
-    ftp_done = Signal(int, list)
-    ftp_test_done = Signal(bool, str)
     archive_progress = Signal(str, int, int)
     archive_done = Signal(int, list)
     smb_test_done = Signal(bool, str)
     smb_index_done = Signal(list, str)
+    remote_test_done = Signal(bool, str)
+    remote_queue_done = Signal(list, dict)
+    remote_library_done = Signal(list, str, str)
+    remote_action_done = Signal(str)
 
 
 class MainWindow(QMainWindow):
@@ -105,24 +107,28 @@ class MainWindow(QMainWindow):
         self.pkgi_config: PkgiConfig = load_pkgi_config(self.db_dir)
         self.pysn = PySNClient()
         self.lan_server = LanHttpServer(self.staging_dir, port=self.settings.lan_server_port)
-        self._ftp_cancel = threading.Event()
         self._staged_bundles: list[BundleRecord] = []
+        self._filtered_library_bundles: list[BundleRecord] = []
         self._archive_bundles: list[BundleRecord] = []
         self._filtered_archive_bundles: list[BundleRecord] = []
         self._pysn_items: list[CatalogItem] = []
+        self._remote_poll_busy = False
+        self._remote_completed_ids: set[str] = set()
+        self._remote_mirror_url: str = ""
 
         self.signals = _BridgeSignals()
         self.signals.download_updated.connect(self._on_download_updated)
         self.signals.db_refresh_done.connect(self._on_db_refresh_done)
         self.signals.db_refresh_progress.connect(self._set_status)
         self.signals.pysn_results.connect(self._on_pysn_results)
-        self.signals.ftp_progress.connect(self._on_ftp_progress)
-        self.signals.ftp_done.connect(self._on_ftp_done)
-        self.signals.ftp_test_done.connect(self._on_ftp_test_done)
         self.signals.archive_progress.connect(self._on_archive_progress)
         self.signals.archive_done.connect(self._on_archive_done)
         self.signals.smb_test_done.connect(self._on_smb_test_done)
         self.signals.smb_index_done.connect(self._on_smb_index_done)
+        self.signals.remote_test_done.connect(self._on_remote_test_done)
+        self.signals.remote_queue_done.connect(self._on_remote_queue_done)
+        self.signals.remote_library_done.connect(self._on_remote_library_done)
+        self.signals.remote_action_done.connect(self._on_remote_action_done)
 
         self.downloader = DownloadManager(
             staging_dir=self.staging_dir,
@@ -144,13 +150,18 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._seed_sample_if_empty()
         self.reload_catalog()
+        self._apply_backend_mode_ui()
         self.refresh_staged_files()
         self.refresh_archive_index()
 
-        # Periodic aggregate stats refresh (every 400ms)
+        # Periodic aggregate stats refresh (every 400ms) + remote queue polling (every 1200ms)
         self._stats_timer = QTimer(self)
         self._stats_timer.timeout.connect(self._refresh_aggregate_bar)
         self._stats_timer.start(400)
+
+        self._remote_timer = QTimer(self)
+        self._remote_timer.timeout.connect(self._poll_remote_queue)
+        self._remote_timer.start(1200)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -165,7 +176,8 @@ class MainWindow(QMainWindow):
         self._build_catalog_tab()
         self._build_pysn_tab()
         self._build_downloads_tab()
-        self._build_transfer_tab()
+        self._build_library_tab()
+        self._build_smb_archive_tab()
         self._build_settings_tab()
 
         # Bottom persistent aggregate download bar
@@ -422,57 +434,120 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(tab, "Downloads (0)")
 
     # ------------------------------------------------------------------ #
-    # Tab 4: Staging, Archive (SMB) & LAN Transfer
+    # Tab 4: My Library & Local PKGi Mirror (PS3 LAN Pull)
     # ------------------------------------------------------------------ #
-    def _build_transfer_tab(self) -> None:
+    def _build_library_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
         splitter = QSplitter(Qt.Orientation.Vertical)
         layout.addWidget(splitter)
 
-        # Top: Local Staged Game Bundles (PKG + Updates + RAP + metadata.json bundled per title)
-        staged_box = QGroupBox("Local Staged Game Bundles ([TITLE_ID] Game Name + metadata.json + exdata/ + updates/)")
-        staged_layout = QVBoxLayout(staged_box)
+        # Top: My Library (unified local or remote game bundles)
+        lib_box = QGroupBox("My Library ([TITLE_ID] Game Name + metadata.json + index.json)")
+        lib_layout = QVBoxLayout(lib_box)
 
-        staged_top = QHBoxLayout()
-        btn_rescan = QPushButton("Rescan Staging")
-        btn_rescan.clicked.connect(self.refresh_staged_files)
-        staged_top.addWidget(btn_rescan)
+        lib_top = QHBoxLayout()
+        btn_refresh_lib = QPushButton("Refresh Library")
+        btn_refresh_lib.clicked.connect(self.refresh_staged_files)
+        lib_top.addWidget(btn_refresh_lib)
 
-        self.btn_archive_sel = QPushButton("Archive Selected -> SMB")
-        self.btn_archive_sel.setObjectName("primaryButton")
-        self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
-        staged_top.addWidget(self.btn_archive_sel)
+        self.btn_rebuild_lib = QPushButton("Rebuild index.json")
+        self.btn_rebuild_lib.clicked.connect(self._rebuild_library_index)
+        lib_top.addWidget(self.btn_rebuild_lib)
 
-        self.btn_archive_all = QPushButton("Archive All -> SMB")
-        self.btn_archive_all.clicked.connect(lambda: self._start_archive_transfer(selected_only=False))
-        staged_top.addWidget(self.btn_archive_all)
+        self.btn_open_lib = QPushButton("Open Folder")
+        self.btn_open_lib.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.staging_dir))))
+        lib_top.addWidget(self.btn_open_lib)
 
-        self.archive_move_cb = QCheckBox("Move (delete local after archiving)")
-        self.archive_move_cb.setChecked(self.settings.archive_move_files)
-        staged_top.addWidget(self.archive_move_cb)
+        self.library_search_input = QLineEdit()
+        self.library_search_input.setPlaceholderText("Filter My Library by game name, Title ID, region, or update version...")
+        self.library_search_input.setClearButtonEnabled(True)
+        self.library_search_input.textChanged.connect(self._render_library_table)
+        lib_top.addWidget(self.library_search_input, stretch=1)
 
-        btn_open = QPushButton("Open Folder")
-        btn_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.staging_dir))))
-        staged_top.addWidget(btn_open)
-        staged_top.addStretch()
-        self.staged_summary_label = QLabel("0 bundles")
-        staged_top.addWidget(self.staged_summary_label)
-        staged_layout.addLayout(staged_top)
+        self.staged_summary_label = QLabel("0 games")
+        lib_top.addWidget(self.staged_summary_label)
+        lib_layout.addLayout(lib_top)
 
         self.staged_table = QTableWidget(0, 7)
-        self.staged_table.setHorizontalHeaderLabels(["Game Bundle", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
+        self.staged_table.setHorizontalHeaderLabels(["Game", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
         self.staged_table.setAlternatingRowColors(True)
         self.staged_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.staged_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.staged_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.staged_table.verticalHeader().setVisible(False)
         self.staged_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        staged_layout.addWidget(self.staged_table)
-        splitter.addWidget(staged_box)
+        lib_layout.addWidget(self.staged_table)
+        splitter.addWidget(lib_box)
 
-        # Middle: Archive Library (Direct SMB2/SMB3 Client — no OS mount required)
-        archive_box = QGroupBox("Archive Library (Direct SMB2/SMB3 Client — index.json Mini-Database)")
+        # Bottom: Local PKGi Mirror (PS3 LAN Pull)
+        lan_box = QGroupBox("Local PKGi Mirror (PS3 Pulls Directly Over LAN HTTP — No FTP Needed)")
+        lan_layout = QVBoxLayout(lan_box)
+
+        self.lan_desc = QLabel(
+            "Serves your Library over HTTP with Range resume and auto-generates <code>pkgi.txt</code> "
+            "(with real Content IDs, names, updates, and RAP licenses from <code>metadata.json</code>) "
+            "so PKGi on your PS3 downloads directly at full LAN speed."
+        )
+        self.lan_desc.setWordWrap(True)
+        lan_layout.addWidget(self.lan_desc)
+
+        mirror_ctrl_row = QHBoxLayout()
+        self.lan_port_label = QLabel("Local Mirror Port:")
+        mirror_ctrl_row.addWidget(self.lan_port_label)
+        self.lan_port_spin = QSpinBox()
+        self.lan_port_spin.setRange(1024, 65535)
+        self.lan_port_spin.setValue(self.settings.lan_server_port)
+        mirror_ctrl_row.addWidget(self.lan_port_spin)
+
+        self.btn_lan_toggle = QPushButton("Start Local Mirror")
+        self.btn_lan_toggle.setObjectName("primaryButton")
+        self.btn_lan_toggle.clicked.connect(self._toggle_lan_server)
+        mirror_ctrl_row.addWidget(self.btn_lan_toggle)
+
+        self.mirror_mode_label = QLabel("")
+        mirror_ctrl_row.addWidget(self.mirror_mode_label, stretch=1)
+        lan_layout.addLayout(mirror_ctrl_row)
+
+        url_form = QFormLayout()
+        self.lan_url_display = QLineEdit()
+        self.lan_url_display.setReadOnly(True)
+        self.lan_url_display.setPlaceholderText("Mirror stopped (or connect to Remote Server in Settings)")
+        url_form.addRow("Mirror pkgi.txt URL:", self.lan_url_display)
+
+        cfg_row = QHBoxLayout()
+        self.lan_config_line = QLineEdit()
+        self.lan_config_line.setReadOnly(True)
+        self.lan_config_line.setPlaceholderText("Paste this into /dev_hdd0/game/NP00PKGI3/USRDIR/config.txt on your PS3")
+        cfg_row.addWidget(self.lan_config_line, stretch=1)
+
+        btn_copy_lan = QPushButton("Copy config.txt Line")
+        btn_copy_lan.clicked.connect(lambda: QApplication.clipboard().setText(self.lan_config_line.text()))
+        cfg_row.addWidget(btn_copy_lan)
+        url_form.addRow("PS3 PKGi config.txt:", cfg_row)
+        lan_layout.addLayout(url_form)
+
+        splitter.addWidget(lan_box)
+        splitter.setSizes([460, 220])
+        self.tabs.addTab(tab, "My Library")
+
+    # ------------------------------------------------------------------ #
+    # Tab 5: SMB Archive (Optional Standalone Tab for Local Mode)
+    # ------------------------------------------------------------------ #
+    def _build_smb_archive_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        self.smb_remote_notice = QLabel(
+            "Remote Backend Mode is active — your Remote Server's My Library IS your archive. "
+            "This tab is only needed if you also want to browse or copy bundles to a separate SMB share."
+        )
+        self.smb_remote_notice.setWordWrap(True)
+        self.smb_remote_notice.setStyleSheet("color: #60a5fa; padding: 4px 6px;")
+        self.smb_remote_notice.setVisible(False)
+        layout.addWidget(self.smb_remote_notice)
+
+        archive_box = QGroupBox("Direct SMB2/SMB3 Archive (No OS Mount Required)")
         archive_layout = QVBoxLayout(archive_box)
 
         smb_row1 = QHBoxLayout()
@@ -522,20 +597,29 @@ class MainWindow(QMainWindow):
         smb_row2.addWidget(self.btn_rebuild_arch)
         archive_layout.addLayout(smb_row2)
 
-        arch_search_row = QHBoxLayout()
+        smb_push_row = QHBoxLayout()
+        self.btn_archive_sel = QPushButton("Upload Selected from My Library -> SMB")
+        self.btn_archive_sel.setObjectName("primaryButton")
+        self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
+        smb_push_row.addWidget(self.btn_archive_sel)
+
+        self.btn_archive_all = QPushButton("Upload All Local -> SMB")
+        self.btn_archive_all.clicked.connect(lambda: self._start_archive_transfer(selected_only=False))
+        smb_push_row.addWidget(self.btn_archive_all)
+
+        self.archive_move_cb = QCheckBox("Move (delete local after upload)")
+        self.archive_move_cb.setChecked(self.settings.archive_move_files)
+        smb_push_row.addWidget(self.archive_move_cb)
+        smb_push_row.addStretch()
+        self.archive_summary_label = QLabel("Set SMB Host & Share")
+        smb_push_row.addWidget(self.archive_summary_label)
+        archive_layout.addLayout(smb_push_row)
+
         self.archive_search_input = QLineEdit()
-        self.archive_search_input.setPlaceholderText("Filter archived games by name, Title ID, region, or update version...")
+        self.archive_search_input.setPlaceholderText("Filter SMB archive by game name, Title ID, region, or update version...")
         self.archive_search_input.setClearButtonEnabled(True)
         self.archive_search_input.textChanged.connect(self._render_archive_table)
-        arch_search_row.addWidget(self.archive_search_input, stretch=1)
-
-        btn_push_arch_ftp = QPushButton("Push Selected Archive -> PS3 FTP")
-        btn_push_arch_ftp.clicked.connect(self._push_archive_ftp)
-        arch_search_row.addWidget(btn_push_arch_ftp)
-
-        self.archive_summary_label = QLabel("Not configured")
-        arch_search_row.addWidget(self.archive_summary_label)
-        archive_layout.addLayout(arch_search_row)
+        archive_layout.addWidget(self.archive_search_input)
 
         self.archive_table = QTableWidget(0, 7)
         self.archive_table.setHorizontalHeaderLabels(["Game", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
@@ -545,128 +629,48 @@ class MainWindow(QMainWindow):
         self.archive_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.archive_table.verticalHeader().setVisible(False)
         self.archive_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        archive_layout.addWidget(self.archive_table)
-        splitter.addWidget(archive_box)
+        archive_layout.addWidget(self.archive_table, stretch=1)
 
-        # Bottom: FTP Push + LAN HTTP Mirror side by side
-        bottom_widget = QWidget()
-        bottom_layout = QHBoxLayout(bottom_widget)
-        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        self.smb_progress = QProgressBar()
+        archive_layout.addWidget(self.smb_progress)
 
-        # FTP Push panel
-        ftp_box = QGroupBox("FTP Push to PS3 (webMAN MOD / multiMAN / HEN)")
-        ftp_layout = QVBoxLayout(ftp_box)
-        ftp_form = QFormLayout()
-
-        host_row = QHBoxLayout()
-        self.ftp_host_input = QLineEdit(self.settings.ps3_ftp_host)
-        self.ftp_port_input = QSpinBox()
-        self.ftp_port_input.setRange(1, 65535)
-        self.ftp_port_input.setValue(self.settings.ps3_ftp_port)
-        host_row.addWidget(self.ftp_host_input, stretch=2)
-        host_row.addWidget(QLabel("Port:"))
-        host_row.addWidget(self.ftp_port_input)
-        ftp_form.addRow("PS3 IP:", host_row)
-
-        cred_row = QHBoxLayout()
-        self.ftp_user_input = QLineEdit(self.settings.ps3_ftp_user)
-        self.ftp_pass_input = QLineEdit(self.settings.ps3_ftp_password)
-        self.ftp_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
-        cred_row.addWidget(self.ftp_user_input)
-        cred_row.addWidget(QLabel("Pass:"))
-        cred_row.addWidget(self.ftp_pass_input)
-        ftp_form.addRow("User:", cred_row)
-
-        self.ftp_pkg_dir_input = QLineEdit(self.settings.ps3_ftp_packages_dir)
-        self.ftp_rap_dir_input = QLineEdit(self.settings.ps3_ftp_exdata_dir)
-        ftp_form.addRow("PKG Dest:", self.ftp_pkg_dir_input)
-        ftp_form.addRow("RAP Dest:", self.ftp_rap_dir_input)
-        ftp_layout.addLayout(ftp_form)
-
-        self.ftp_notify_cb = QCheckBox("Send webMAN MOD on-screen popup on completion")
-        self.ftp_notify_cb.setChecked(self.settings.webman_notify)
-        ftp_layout.addWidget(self.ftp_notify_cb)
-
-        ftp_btns = QHBoxLayout()
-        btn_ftp_test = QPushButton("Test FTP")
-        btn_ftp_test.clicked.connect(self._test_ps3_ftp)
-        ftp_btns.addWidget(btn_ftp_test)
-
-        self.btn_ftp_push_sel = QPushButton("Push Selected")
-        self.btn_ftp_push_sel.setObjectName("primaryButton")
-        self.btn_ftp_push_sel.clicked.connect(lambda: self._push_ftp(selected_only=True))
-        ftp_btns.addWidget(self.btn_ftp_push_sel)
-
-        self.btn_ftp_push_all = QPushButton("Push All")
-        self.btn_ftp_push_all.clicked.connect(lambda: self._push_ftp(selected_only=False))
-        ftp_btns.addWidget(self.btn_ftp_push_all)
-
-        btn_ftp_cancel = QPushButton("Stop")
-        btn_ftp_cancel.setObjectName("dangerButton")
-        btn_ftp_cancel.clicked.connect(self._ftp_cancel.set)
-        ftp_btns.addWidget(btn_ftp_cancel)
-        ftp_layout.addLayout(ftp_btns)
-
-        self.ftp_progress = QProgressBar()
-        ftp_layout.addWidget(self.ftp_progress)
         self.transfer_log = QPlainTextEdit()
         self.transfer_log.setReadOnly(True)
-        self.transfer_log.setMaximumHeight(95)
-        ftp_layout.addWidget(self.transfer_log)
-        bottom_layout.addWidget(ftp_box, stretch=3)
+        self.transfer_log.setMaximumHeight(110)
+        archive_layout.addWidget(self.transfer_log)
 
-        # LAN HTTP Server panel
-        lan_box = QGroupBox("LAN HTTP Server (Local PKGi Mirror)")
-        lan_layout = QVBoxLayout(lan_box)
-        lan_desc = QLabel(
-            "Serves your staged files over HTTP (with Range resume) and generates a local "
-            "<code>pkgi.txt</code> so PKGi on your PS3 can pull packages from this PC at full LAN speed."
-        )
-        lan_desc.setWordWrap(True)
-        lan_layout.addWidget(lan_desc)
-
-        port_row = QHBoxLayout()
-        port_row.addWidget(QLabel("Port:"))
-        self.lan_port_spin = QSpinBox()
-        self.lan_port_spin.setRange(1024, 65535)
-        self.lan_port_spin.setValue(self.settings.lan_server_port)
-        port_row.addWidget(self.lan_port_spin)
-        self.btn_lan_toggle = QPushButton("Start LAN Server")
-        self.btn_lan_toggle.setObjectName("primaryButton")
-        self.btn_lan_toggle.clicked.connect(self._toggle_lan_server)
-        port_row.addWidget(self.btn_lan_toggle)
-        lan_layout.addLayout(port_row)
-
-        self.lan_url_display = QLineEdit()
-        self.lan_url_display.setReadOnly(True)
-        self.lan_url_display.setPlaceholderText("Server stopped")
-        lan_layout.addWidget(QLabel("Base URL:"))
-        lan_layout.addWidget(self.lan_url_display)
-
-        self.lan_config_line = QLineEdit()
-        self.lan_config_line.setReadOnly(True)
-        self.lan_config_line.setPlaceholderText("Add this line to PS3 PKGi config.txt when server is running")
-        lan_layout.addWidget(QLabel("PS3 PKGi config.txt line:"))
-        lan_layout.addWidget(self.lan_config_line)
-
-        btn_copy_lan = QPushButton("Copy config.txt Line")
-        btn_copy_lan.clicked.connect(lambda: QApplication.clipboard().setText(self.lan_config_line.text()))
-        lan_layout.addWidget(btn_copy_lan)
-        lan_layout.addStretch()
-
-        bottom_layout.addWidget(lan_box, stretch=2)
-        splitter.addWidget(bottom_widget)
-        splitter.setSizes([230, 230, 240])
-
-        self.tabs.addTab(tab, "Staging & Archive")
+        layout.addWidget(archive_box)
+        self.tabs.addTab(tab, "SMB Archive")
 
     # ------------------------------------------------------------------ #
-    # Tab 5: Settings
+    # Tab 6: Settings
     # ------------------------------------------------------------------ #
     def _build_settings_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
         form = QFormLayout()
+
+        self.set_backend_mode = QComboBox()
+        self.set_backend_mode.addItem("Local (Download & Serve from This PC)", "local")
+        self.set_backend_mode.addItem("Remote Server (pkgi-pc-server CLI Backend)", "remote")
+        mode_idx = self.set_backend_mode.findData(self.settings.backend_mode)
+        if mode_idx >= 0:
+            self.set_backend_mode.setCurrentIndex(mode_idx)
+        form.addRow("Backend Mode:", self.set_backend_mode)
+
+        remote_row = QHBoxLayout()
+        self.set_remote_url = QLineEdit(self.settings.remote_server_url)
+        self.set_remote_url.setPlaceholderText("http://192.168.1.2:8089")
+        remote_row.addWidget(self.set_remote_url, stretch=2)
+        remote_row.addWidget(QLabel("Token:"))
+        self.set_remote_token = QLineEdit(self.settings.remote_api_token)
+        self.set_remote_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.set_remote_token.setPlaceholderText("(optional)")
+        remote_row.addWidget(self.set_remote_token, stretch=1)
+        self.btn_test_remote = QPushButton("Test Remote")
+        self.btn_test_remote.clicked.connect(self._test_remote_server)
+        remote_row.addWidget(self.btn_test_remote)
+        form.addRow("Remote Backend:", remote_row)
 
         db_row = QHBoxLayout()
         self.set_db_dir = QLineEdit(self.settings.pkgi_dir)
@@ -682,7 +686,7 @@ class MainWindow(QMainWindow):
         btn_browse_stg.clicked.connect(lambda: self._pick_dir(self.set_staging_dir))
         stg_row.addWidget(self.set_staging_dir)
         stg_row.addWidget(btn_browse_stg)
-        form.addRow("Staging Directory:", stg_row)
+        form.addRow("My Library Directory (Local):", stg_row)
 
         smb_cfg_row = QHBoxLayout()
         self.set_smb_host = QLineEdit(self.settings.smb_host)
@@ -1033,9 +1037,169 @@ class MainWindow(QMainWindow):
             self._enqueue_item(it)
 
     # ------------------------------------------------------------------ #
+    # Backend Mode Helpers (Local vs Remote CLI Server)
+    # ------------------------------------------------------------------ #
+    def _is_remote_mode(self) -> bool:
+        return self.settings.backend_mode == "remote" and bool(self.settings.remote_server_url.strip())
+
+    def _remote_client(self) -> RemoteBackendClient:
+        return RemoteBackendClient(
+            base_url=self.settings.remote_server_url,
+            token=self.settings.remote_api_token,
+        )
+
+    def _apply_backend_mode_ui(self) -> None:
+        remote = self._is_remote_mode()
+        if remote:
+            url = self.settings.remote_server_url.strip().rstrip("/")
+            self.engine_badge.setText(f"Mode: Remote ({url})")
+            self.btn_open_lib.setEnabled(False)
+            self.lan_port_label.setVisible(False)
+            self.lan_port_spin.setVisible(False)
+            self.btn_lan_toggle.setVisible(False)
+            self.mirror_mode_label.setText("Remote PKGi Mirror is hosted directly by pkgi-pc-server (always on).")
+            mirror = self._remote_mirror_url or f"{url}/pkgi.txt"
+            self.lan_url_display.setText(mirror)
+            self.lan_config_line.setText(f"url {mirror}")
+            self.smb_remote_notice.setVisible(True)
+        else:
+            self.engine_badge.setText(f"Mode: Local ({self.downloader.active_engine_label})")
+            self.btn_open_lib.setEnabled(True)
+            self.lan_port_label.setVisible(True)
+            self.lan_port_spin.setVisible(True)
+            self.btn_lan_toggle.setVisible(True)
+            self.mirror_mode_label.setText("")
+            if self.lan_server.is_running:
+                self.lan_url_display.setText(f"{self.lan_server.base_url}/pkgi.txt")
+                self.lan_config_line.setText(f"url {self.lan_server.base_url}/pkgi.txt")
+            else:
+                self.lan_url_display.setText("")
+                self.lan_config_line.setText("")
+            self.smb_remote_notice.setVisible(False)
+
+    def _test_remote_server(self) -> None:
+        url = self.set_remote_url.text().strip()
+        tok = self.set_remote_token.text().strip()
+        self.btn_test_remote.setEnabled(False)
+        self._set_status(f"Testing remote pkgi-pc-server at {url}...")
+
+        def _worker():
+            ok, msg = RemoteBackendClient(url, tok).test_connection()
+            self.signals.remote_test_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_remote_test_done(self, ok: bool, msg: str) -> None:
+        self.btn_test_remote.setEnabled(True)
+        self._set_status(msg)
+        if ok:
+            QMessageBox.information(self, "Remote Server Connected", msg)
+        else:
+            QMessageBox.warning(self, "Remote Server Error", msg)
+
+    def _poll_remote_queue(self) -> None:
+        if not self._is_remote_mode() or self._remote_poll_busy:
+            return
+        self._remote_poll_busy = True
+        client = self._remote_client()
+
+        def _worker():
+            try:
+                tasks, stats = client.get_queue()
+                self.signals.remote_queue_done.emit(tasks, stats)
+            except Exception:
+                self._remote_poll_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_remote_queue_done(self, tasks: list, stats: dict) -> None:
+        self._remote_poll_busy = False
+        if not self._is_remote_mode():
+            return
+
+        self.dl_table.setRowCount(0)
+        self._dl_row_map.clear()
+        newly_completed = False
+        for t in tasks:
+            tid = str(t.get("task_id", ""))
+            row = self.dl_table.rowCount()
+            self.dl_table.insertRow(row)
+            self._dl_row_map[tid] = row
+
+            name_item = QTableWidgetItem(str(t.get("name", "")))
+            name_item.setData(Qt.ItemDataRole.UserRole, tid)
+            self.dl_table.setItem(row, 0, name_item)
+            status = str(t.get("status", ""))
+            self.dl_table.setItem(row, 1, QTableWidgetItem(status))
+
+            bar = QProgressBar()
+            bar.setRange(0, 1000)
+            bar.setValue(int(float(t.get("progress_pct", 0.0)) * 10))
+            self.dl_table.setCellWidget(row, 2, bar)
+
+            dl_b = int(t.get("downloaded_bytes", 0))
+            tot_b = int(t.get("total_bytes", 0))
+            tot_str = format_bytes(tot_b) if tot_b > 0 else "?"
+            self.dl_table.setItem(row, 3, QTableWidgetItem(f"{format_bytes(dl_b)} / {tot_str}"))
+
+            spd = float(t.get("speed_bps", 0.0))
+            self.dl_table.setItem(row, 4, QTableWidgetItem(f"{spd / (1024 * 1024):.2f} MB/s" if spd > 0 else "-"))
+            self.dl_table.setItem(row, 5, QTableWidgetItem(format_eta(t.get("eta_seconds"))))
+
+            notes = []
+            if t.get("error_message"):
+                notes.append(str(t["error_message"]))
+            else:
+                if t.get("hash_verified") is True:
+                    notes.append("Hash OK")
+                if t.get("rap_path"):
+                    notes.append("RAP staged")
+            self.dl_table.setItem(row, 6, QTableWidgetItem(" | ".join(notes)))
+
+            if status == DownloadStatus.COMPLETED.value and tid not in self._remote_completed_ids:
+                self._remote_completed_ids.add(tid)
+                newly_completed = True
+
+        active = int(stats.get("active", 0))
+        dl = int(stats.get("downloaded_bytes", 0))
+        tot = int(stats.get("total_bytes", 0))
+        speed = float(stats.get("speed_bps", 0.0))
+        self.tabs.setTabText(2, f"Downloads ({active}/{len(tasks)})" if tasks else "Downloads (0)")
+        if active > 0:
+            self.agg_label.setText(f"Remote downloading {active} file(s) — {format_bytes(dl)} / {format_bytes(tot)}")
+            pct = int((dl / tot) * 100) if tot > 0 else 0
+            self.agg_progress.setValue(min(100, pct))
+            self.agg_speed_label.setText(f"{speed / (1024 * 1024):.2f} MB/s")
+        else:
+            self.agg_label.setText("Remote idle — 0 active downloads")
+            self.agg_progress.setValue(100 if tot > 0 and dl >= tot else 0)
+            self.agg_speed_label.setText("0.00 MB/s")
+
+        if newly_completed:
+            self.refresh_staged_files()
+
+    def _on_remote_action_done(self, msg: str) -> None:
+        self._set_status(msg)
+        self._poll_remote_queue()
+
+    # ------------------------------------------------------------------ #
     # Download Queue Actions
     # ------------------------------------------------------------------ #
-    def _enqueue_item(self, item: CatalogItem) -> DownloadTask:
+    def _enqueue_item(self, item: CatalogItem) -> Optional[DownloadTask]:
+        if self._is_remote_mode():
+            client = self._remote_client()
+            self._set_status(f"Sending '{item.name}' to remote server...")
+
+            def _worker():
+                try:
+                    tids = client.enqueue([item])
+                    self.signals.remote_action_done.emit(f"Queued '{item.name}' on remote server ({tids[0] if tids else 'ok'}).")
+                except Exception as exc:
+                    self.signals.remote_action_done.emit(f"Remote enqueue failed: {exc}")
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return None
+
         task = self.downloader.enqueue(item)
         self._ensure_dl_row(task)
         self._update_dl_tab_title()
@@ -1092,11 +1256,34 @@ class MainWindow(QMainWindow):
 
     def _control_selected_downloads(self, action: str) -> None:
         rows = sorted({idx.row() for idx in self.dl_table.selectionModel().selectedRows()})
+        tids = []
         for r in rows:
             item = self.dl_table.item(r, 0)
-            if not item:
-                continue
-            tid = item.data(Qt.ItemDataRole.UserRole)
+            if item:
+                tids.append(item.data(Qt.ItemDataRole.UserRole))
+        if not tids:
+            return
+
+        if self._is_remote_mode():
+            client = self._remote_client()
+
+            def _worker():
+                try:
+                    for tid in tids:
+                        if action == "pause":
+                            client.pause_task(tid)
+                        elif action == "resume":
+                            client.resume_task(tid)
+                        elif action == "cancel":
+                            client.cancel_task(tid)
+                    self.signals.remote_action_done.emit(f"Remote {action} sent for {len(tids)} task(s).")
+                except Exception as exc:
+                    self.signals.remote_action_done.emit(f"Remote {action} failed: {exc}")
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
+        for tid in tids:
             if action == "pause":
                 self.downloader.pause(tid)
             elif action == "resume":
@@ -1105,6 +1292,19 @@ class MainWindow(QMainWindow):
                 self.downloader.cancel(tid)
 
     def _clear_finished_downloads(self) -> None:
+        if self._is_remote_mode():
+            client = self._remote_client()
+
+            def _worker():
+                try:
+                    client.clear_finished()
+                    self.signals.remote_action_done.emit("Cleared finished remote downloads.")
+                except Exception as exc:
+                    self.signals.remote_action_done.emit(f"Remote clear failed: {exc}")
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
         self.downloader.clear_finished()
         self.dl_table.setRowCount(0)
         self._dl_row_map.clear()
@@ -1113,11 +1313,15 @@ class MainWindow(QMainWindow):
         self._update_dl_tab_title()
 
     def _update_dl_tab_title(self) -> None:
+        if self._is_remote_mode():
+            return
         tasks = self.downloader.get_tasks()
         active = sum(1 for t in tasks if t.status in (DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING, DownloadStatus.MERGING, DownloadStatus.VERIFYING))
         self.tabs.setTabText(2, f"Downloads ({active}/{len(tasks)})" if tasks else "Downloads (0)")
 
     def _refresh_aggregate_bar(self) -> None:
+        if self._is_remote_mode():
+            return
         dl, tot, speed, active = self.downloader.aggregate_stats()
         if active > 0:
             self.agg_label.setText(f"Downloading {active} file(s) — {format_bytes(dl)} / {format_bytes(tot)}")
@@ -1130,13 +1334,81 @@ class MainWindow(QMainWindow):
             self.agg_speed_label.setText("0.00 MB/s")
 
     # ------------------------------------------------------------------ #
-    # Staging, Archive (SMB) & LAN Transfer Actions
+    # My Library, Local PKGi Mirror & Separate SMB Archive Actions
     # ------------------------------------------------------------------ #
     def refresh_staged_files(self) -> None:
+        if self._is_remote_mode():
+            client = self._remote_client()
+            self.staged_summary_label.setText("Loading remote library...")
+
+            def _worker():
+                try:
+                    bundles, mirror_url = client.get_library()
+                    self.signals.remote_library_done.emit(bundles, mirror_url, "")
+                except Exception as exc:
+                    self.signals.remote_library_done.emit([], "", f"Remote library error: {exc}")
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
         self._staged_bundles = scan_bundles(self.staging_dir)
+        self._render_library_table()
+        if self.lan_server.is_running:
+            generate_lan_pkgi_manifest(self.staging_dir, self.lan_server.base_url)
+
+    def _rebuild_library_index(self) -> None:
+        if self._is_remote_mode():
+            client = self._remote_client()
+            self.btn_rebuild_lib.setEnabled(False)
+            self._set_status("Rebuilding remote index.json & pkgi.txt...")
+
+            def _worker():
+                try:
+                    bundles, mirror_url = client.rebuild_library()
+                    self.signals.remote_library_done.emit(bundles, mirror_url, f"Rebuilt remote library ({len(bundles)} game(s)).")
+                except Exception as exc:
+                    self.signals.remote_library_done.emit([], "", f"Remote rebuild failed: {exc}")
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
+        self._staged_bundles = rebuild_index(self.staging_dir)
+        self._render_library_table()
+        if self.lan_server.is_running:
+            generate_lan_pkgi_manifest(self.staging_dir, self.lan_server.base_url)
+        self._set_status(f"Rebuilt local library index.json ({len(self._staged_bundles)} game(s)).")
+
+    def _on_remote_library_done(self, bundles: list, mirror_url: str, msg: str) -> None:
+        self.btn_rebuild_lib.setEnabled(True)
+        if not self._is_remote_mode():
+            return
+        if msg and "error:" in msg.lower() or "failed:" in msg.lower():
+            self.staged_summary_label.setText("Remote unreachable")
+            self._set_status(msg)
+            return
+        self._staged_bundles = list(bundles)
+        if mirror_url:
+            self._remote_mirror_url = mirror_url
+            self.lan_url_display.setText(mirror_url)
+            self.lan_config_line.setText(f"url {mirror_url}")
+        self._render_library_table()
+        if msg:
+            self._set_status(msg)
+
+    def _render_library_table(self) -> None:
+        query = self.library_search_input.text().strip().lower() if hasattr(self, "library_search_input") else ""
+        filtered: list[BundleRecord] = []
+        for rec in self._staged_bundles:
+            if query:
+                hay = f"{rec.game_name} {rec.title_id} {rec.region} {rec.update_versions} {rec.folder_name}".lower()
+                if not all(tok in hay for tok in query.split()):
+                    continue
+            filtered.append(rec)
+        self._filtered_library_bundles = filtered
+
         self.staged_table.setRowCount(0)
         total_sz = 0
-        for rec in self._staged_bundles:
+        for rec in filtered:
             total_sz += rec.total_size
             r = self.staged_table.rowCount()
             self.staged_table.insertRow(r)
@@ -1147,13 +1419,11 @@ class MainWindow(QMainWindow):
             self.staged_table.setItem(r, 4, QTableWidgetItem(rec.update_versions))
             self.staged_table.setItem(r, 5, QTableWidgetItem(str(len(rec.raps))))
             self.staged_table.setItem(r, 6, QTableWidgetItem(format_bytes(rec.total_size)))
-        self.staged_summary_label.setText(f"{len(self._staged_bundles)} bundle(s) — {format_bytes(total_sz)}")
-        if self.lan_server.is_running:
-            generate_lan_pkgi_manifest(self.staging_dir, self.lan_server.base_url)
+        self.staged_summary_label.setText(f"{len(filtered)}/{len(self._staged_bundles)} game(s) — {format_bytes(total_sz)}")
 
     def _selected_staged_bundles(self) -> list[BundleRecord]:
         rows = sorted({idx.row() for idx in self.staged_table.selectionModel().selectedRows()})
-        return [self._staged_bundles[r] for r in rows if 0 <= r < len(self._staged_bundles)]
+        return [self._filtered_library_bundles[r] for r in rows if 0 <= r < len(self._filtered_library_bundles)]
 
     def _selected_archive_bundles(self) -> list[BundleRecord]:
         rows = sorted({idx.row() for idx in self.archive_table.selectionModel().selectedRows()})
@@ -1342,159 +1612,25 @@ class MainWindow(QMainWindow):
     def _on_archive_progress(self, msg: str, cur: int, tot: int) -> None:
         self._set_status(msg)
         if tot > 0:
-            self.ftp_progress.setValue(min(100, int((cur / tot) * 100)))
+            self.smb_progress.setValue(min(100, int((cur / tot) * 100)))
 
     def _on_archive_done(self, count: int, logs: list[str]) -> None:
         self.btn_archive_sel.setEnabled(True)
         self.btn_archive_all.setEnabled(True)
-        self.ftp_progress.setValue(100)
+        self.smb_progress.setValue(100)
         for ln in logs:
             self.transfer_log.appendPlainText(ln)
         self.refresh_staged_files()
         self.refresh_archive_index()
-        self._set_status(f"Archive transfer complete: {count} bundle(s) synced & index.json updated.")
-
-    def _test_ps3_ftp(self) -> None:
-        host = self.ftp_host_input.text().strip()
-        port = self.ftp_port_input.value()
-        user = self.ftp_user_input.text().strip()
-        pwd = self.ftp_pass_input.text()
-        self.transfer_log.appendPlainText(f"Testing FTP connection to {host}:{port}...")
-
-        def _worker():
-            ok, msg = PS3FtpTransfer.test_connection(host, port, user, pwd)
-            self.signals.ftp_test_done.emit(ok, msg)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_ftp_test_done(self, ok: bool, msg: str) -> None:
-        self.transfer_log.appendPlainText(msg)
-        self._set_status(msg)
-
-    def _push_archive_ftp(self) -> None:
-        bundles = self._selected_archive_bundles()
-        if not bundles:
-            QMessageBox.information(self, "No Archive Selection", "Select one or more archived games to push to PS3 FTP.")
-            return
-        target = self._current_smb_target(persist=True)
-        if not target.is_configured:
-            QMessageBox.information(self, "SMB Not Configured", "Enter SMB Host and Share first.")
-            return
-        host = self.ftp_host_input.text().strip()
-        port = self.ftp_port_input.value()
-        user = self.ftp_user_input.text().strip()
-        pwd = self.ftp_pass_input.text()
-        pkg_dir = self.ftp_pkg_dir_input.text().strip() or "/dev_hdd0/packages"
-        rap_dir = self.ftp_rap_dir_input.text().strip() or "/dev_hdd0/exdata"
-        notify = self.ftp_notify_cb.isChecked()
-
-        self._ftp_cancel.clear()
-        self.btn_ftp_push_sel.setEnabled(False)
-        self.btn_ftp_push_all.setEnabled(False)
-        self.transfer_log.appendPlainText(
-            f"Streaming {len(bundles)} archived bundle(s) from {target.display_uri} -> PS3 FTP {host}:{port}..."
-        )
-
-        def _worker():
-            try:
-                client = SmbArchiveClient(target)
-                files: list[StagedFile] = []
-                for rec in bundles:
-                    files.extend(client.scan_remote_bundle_files(rec.folder_name))
-                if not files:
-                    self.signals.ftp_done.emit(0, ["No PKG/RAP files found in selected SMB archive bundle(s)."])
-                    return
-                uploaded, logs = PS3FtpTransfer.push_files(
-                    host,
-                    port,
-                    user,
-                    pwd,
-                    files,
-                    packages_dir=pkg_dir,
-                    exdata_dir=rap_dir,
-                    progress_cb=lambda m, sent, tot, spd: self.signals.ftp_progress.emit(m, sent, tot, spd),
-                    cancel_event=self._ftp_cancel,
-                    webman_notify=notify,
-                )
-            except Exception as exc:
-                uploaded, logs = 0, [f"SMB->FTP error: {exc}"]
-            self.signals.ftp_done.emit(uploaded, logs)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _push_ftp(self, selected_only: bool) -> None:
-        bundles = self._selected_staged_bundles() if selected_only else list(self._staged_bundles)
-        files: list[StagedFile] = []
-        for rec in bundles:
-            files.extend(scan_bundle_files(rec.bundle_dir))
-        self._push_ftp_files(files)
-
-    def _push_ftp_files(self, files: list[StagedFile]) -> None:
-        if not files:
-            QMessageBox.information(self, "No Files", "Select staged or archived game bundles to push over FTP.")
-            return
-        host = self.ftp_host_input.text().strip()
-        port = self.ftp_port_input.value()
-        user = self.ftp_user_input.text().strip()
-        pwd = self.ftp_pass_input.text()
-        pkg_dir = self.ftp_pkg_dir_input.text().strip() or "/dev_hdd0/packages"
-        rap_dir = self.ftp_rap_dir_input.text().strip() or "/dev_hdd0/exdata"
-        notify = self.ftp_notify_cb.isChecked()
-
-        # Persist latest FTP settings
-        self.settings.ps3_ftp_host = host
-        self.settings.ps3_ftp_port = port
-        self.settings.ps3_ftp_user = user
-        self.settings.ps3_ftp_password = pwd
-        self.settings.ps3_ftp_packages_dir = pkg_dir
-        self.settings.ps3_ftp_exdata_dir = rap_dir
-        self.settings.webman_notify = notify
-        self.settings.save()
-
-        self._ftp_cancel.clear()
-        self.btn_ftp_push_sel.setEnabled(False)
-        self.btn_ftp_push_all.setEnabled(False)
-        self.transfer_log.appendPlainText(f"Pushing {len(files)} file(s) to PS3 FTP {host}:{port}...")
-
-        def _worker():
-            try:
-                uploaded, logs = PS3FtpTransfer.push_files(
-                    host,
-                    port,
-                    user,
-                    pwd,
-                    files,
-                    packages_dir=pkg_dir,
-                    exdata_dir=rap_dir,
-                    progress_cb=lambda m, sent, tot, spd: self.signals.ftp_progress.emit(m, sent, tot, spd),
-                    cancel_event=self._ftp_cancel,
-                    webman_notify=notify,
-                )
-            except Exception as exc:
-                uploaded, logs = 0, [f"FTP error: {exc}"]
-            self.signals.ftp_done.emit(uploaded, logs)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_ftp_progress(self, msg: str, sent: int, tot: int, speed_bps: float) -> None:
-        pct = int((sent / tot) * 100) if tot > 0 else 0
-        self.ftp_progress.setValue(min(100, pct))
-        self._set_status(f"{msg} ({pct}% — {speed_bps / (1024 * 1024):.2f} MB/s)")
-
-    def _on_ftp_done(self, uploaded: int, logs: list[str]) -> None:
-        self.btn_ftp_push_sel.setEnabled(True)
-        self.btn_ftp_push_all.setEnabled(True)
-        for ln in logs:
-            self.transfer_log.appendPlainText(ln)
-        self._set_status(f"FTP transfer complete: {uploaded} file(s).")
+        self._set_status(f"SMB archive transfer complete: {count} bundle(s) synced & index.json updated.")
 
     def _toggle_lan_server(self) -> None:
         if self.lan_server.is_running:
             self.lan_server.stop()
-            self.btn_lan_toggle.setText("Start LAN Server")
+            self.btn_lan_toggle.setText("Start Local Mirror")
             self.lan_url_display.setText("")
             self.lan_config_line.setText("")
-            self._set_status("LAN HTTP server stopped.")
+            self._set_status("Local PKGi mirror stopped.")
             return
 
         port = self.lan_port_spin.value()
@@ -1502,12 +1638,12 @@ class MainWindow(QMainWindow):
         try:
             base_url = self.lan_server.start()
         except Exception as exc:
-            QMessageBox.critical(self, "LAN Server Error", f"Could not bind port {port}: {exc}")
+            QMessageBox.critical(self, "Local Mirror Error", f"Could not bind port {port}: {exc}")
             return
-        self.btn_lan_toggle.setText("Stop LAN Server")
-        self.lan_url_display.setText(base_url)
+        self.btn_lan_toggle.setText("Stop Local Mirror")
+        self.lan_url_display.setText(f"{base_url}/pkgi.txt")
         self.lan_config_line.setText(f"url {base_url}/pkgi.txt")
-        self._set_status(f"LAN HTTP server listening at {base_url}")
+        self._set_status(f"Local PKGi mirror listening at {base_url}/pkgi.txt")
 
     # ------------------------------------------------------------------ #
     # Settings Actions
@@ -1523,6 +1659,9 @@ class MainWindow(QMainWindow):
             self.set_rpcs3_yml.setText(chosen)
 
     def _save_settings(self) -> None:
+        self.settings.backend_mode = self.set_backend_mode.currentData() or "local"
+        self.settings.remote_server_url = self.set_remote_url.text().strip().rstrip("/")
+        self.settings.remote_api_token = self.set_remote_token.text().strip()
         self.settings.pkgi_dir = self.set_db_dir.text().strip() or self.settings.pkgi_dir
         self.settings.staging_dir = self.set_staging_dir.text().strip() or self.settings.staging_dir
         self.settings.smb_host = self.set_smb_host.text().strip()
@@ -1556,10 +1695,13 @@ class MainWindow(QMainWindow):
             auto_generate_rap=self.settings.auto_generate_rap,
             combine_ps4_pieces=self.settings.combine_ps4_pieces,
         )
-        self.engine_badge.setText(f"Engine: {self.downloader.active_engine_label}")
+        self._remote_completed_ids.clear()
+        self._apply_backend_mode_ui()
         self.reload_catalog()
         self.refresh_staged_files()
         self.refresh_archive_index()
+        if self._is_remote_mode():
+            self._poll_remote_queue()
         self._set_status("Settings saved and applied.")
 
     def _set_status(self, message: str) -> None:

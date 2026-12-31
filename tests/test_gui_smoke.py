@@ -18,7 +18,9 @@ def test_gui_launches_and_filters(tmp_path: Path):
         staging_dir=str(tmp_path / "staging"),
     )
     win = MainWindow(settings=settings)
-    assert win.tabs.count() == 5
+    assert win.tabs.count() == 6
+    assert win.tabs.tabText(3) == "My Library"
+    assert win.tabs.tabText(4) == "SMB Archive"
     # Sample data should auto-seed when db dir is empty
     assert win.catalog_model.total_count() >= 3
 

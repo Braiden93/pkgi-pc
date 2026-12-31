@@ -235,9 +235,84 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
 
 
-def generate_lan_pkgi_manifest(staging_dir: Path, base_url: str) -> Path:
-    """Generate a local pkgi.txt inside staging_dir pointing to the PC LAN HTTP server."""
-    staged = scan_staged_files(staging_dir)
+def _clean_csv_field(text: str) -> str:
+    return (text or "").replace(",", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def generate_lan_pkgi_manifest(staging_dir: Path, base_url: str, url_prefix: str = "") -> Path:
+    """Generate a local pkgi.txt inside staging_dir pointing to the LAN HTTP server.
+
+    Reads per-bundle metadata.json when available so PS3 PKGi gets accurate Content IDs,
+    content types, human-readable names, RAP licenses, and checksums; falls back to raw
+    .pkg/.rap scanning for manual folders.
+    """
+    import json
+    from .models import ContentType
+
+    root = Path(staging_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    prefix = url_prefix.strip("/")
+    base = base_url.rstrip("/")
+    type_by_label = {ct.label.lower(): int(ct) for ct in ContentType}
+
+    lines: list[str] = []
+    seen_rel: set[str] = set()
+
+    def _build_url(rel_posix: str) -> str:
+        parts = [quote(p) for p in Path(rel_posix).parts]
+        if prefix:
+            return f"{base}/{prefix}/" + "/".join(parts)
+        return f"{base}/" + "/".join(parts)
+
+    # 1. Read structured bundle folders with metadata.json
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        meta_path = child / "metadata.json"
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        rap_by_cid: dict[str, str] = {}
+        fallback_rap = ""
+        for r in meta.get("raps", []):
+            r_hex = (r.get("rap_hex") or "").strip().upper()
+            if not r_hex and r.get("rel_path"):
+                rp = child / r["rel_path"]
+                if rp.exists() and rp.stat().st_size == 16:
+                    r_hex = rp.read_bytes().hex().upper()
+            if r_hex:
+                if r.get("content_id"):
+                    rap_by_cid[r["content_id"]] = r_hex
+                if not fallback_rap:
+                    fallback_rap = r_hex
+
+        entries = list(meta.get("packages", [])) + list(meta.get("updates", []))
+        for idx, entry in enumerate(entries):
+            rel_in_bundle = entry.get("rel_path") or entry.get("filename", "")
+            if not rel_in_bundle or not rel_in_bundle.lower().endswith(".pkg"):
+                continue
+            full_path = child / rel_in_bundle
+            if not full_path.exists():
+                continue
+            rel_from_root = str(full_path.relative_to(root)).replace("\\", "/")
+            seen_rel.add(rel_from_root)
+
+            cid = entry.get("content_id") or meta.get("content_id") or f"UP0000-LOCAL{idx:04d}_00-0000000000000000"
+            ct_label = str(entry.get("content_type", "Game")).lower()
+            ct_num = type_by_label.get(ct_label, 1)
+            name = _clean_csv_field(entry.get("name") or meta.get("game_name") or full_path.stem)
+            desc = _clean_csv_field(f"LAN Mirror ({meta.get('title_id') or meta.get('region', 'PS3')})")
+            rap_hex = "" if ct_num == int(ContentType.UPDATE) else rap_by_cid.get(cid, fallback_rap)
+            size = full_path.stat().st_size
+            checksum = entry.get("checksum", "") if entry.get("hash_algorithm") == "sha256" else ""
+            lines.append(f"{cid},{ct_num},{name},{desc},{rap_hex},{_build_url(rel_from_root)},{size},{checksum}")
+
+    # 2. Fallback for any unindexed .pkg files on disk
+    staged = scan_staged_files(root)
     rap_map: dict[str, str] = {}
     for sf in staged:
         if sf.kind == "RAP":
@@ -245,19 +320,18 @@ def generate_lan_pkgi_manifest(staging_dir: Path, base_url: str) -> Path:
             if len(raw) == 16:
                 rap_map[sf.path.stem] = raw.hex().upper()
 
-    lines: list[str] = []
     for idx, sf in enumerate(staged):
         if sf.kind != "PKG":
             continue
+        rel_posix = sf.rel_path.replace("\\", "/")
+        if rel_posix in seen_rel:
+            continue
         stem = sf.path.stem
         rap_hex = rap_map.get(stem, "")
-        url_path = "/".join(quote(part) for part in Path(sf.rel_path).parts)
-        pkg_url = f"{base_url.rstrip('/')}/{url_path}"
         cid = stem if "-" in stem else f"UP0000-LOCAL{idx:04d}_00-0000000000000000"
-        lines.append(f"{cid},1,{stem},Local LAN staged package,{rap_hex},{pkg_url},{sf.size},")
+        lines.append(f"{cid},1,{_clean_csv_field(stem)},Local LAN package,{rap_hex},{_build_url(rel_posix)},{sf.size},")
 
-    manifest_path = staging_dir / "pkgi.txt"
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = root / "pkgi.txt"
     manifest_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return manifest_path
 
