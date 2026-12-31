@@ -173,6 +173,22 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         root_layout.addWidget(self.tabs, stretch=1)
 
+        # Persistent Local / Remote mode switcher in the top-right of the tab bar
+        mode_corner = QWidget()
+        mode_layout = QHBoxLayout(mode_corner)
+        mode_layout.setContentsMargins(6, 2, 4, 2)
+        mode_layout.setSpacing(6)
+        mode_lbl = QLabel("Backend:")
+        mode_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
+        mode_layout.addWidget(mode_lbl)
+        self.top_mode_combo = QComboBox()
+        self.top_mode_combo.addItem("Local (This PC)", "local")
+        self.top_mode_combo.addItem("Remote Server", "remote")
+        self.top_mode_combo.setMinimumWidth(145)
+        self.top_mode_combo.currentIndexChanged.connect(self._on_top_mode_changed)
+        mode_layout.addWidget(self.top_mode_combo)
+        self.tabs.setCornerWidget(mode_corner, Qt.Corner.TopRightCorner)
+
         self._build_catalog_tab()
         self._build_pysn_tab()
         self._build_downloads_tab()
@@ -443,8 +459,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(splitter)
 
         # Top: My Library (unified local or remote game bundles)
-        lib_box = QGroupBox("My Library ([TITLE_ID] Game Name + metadata.json + index.json)")
-        lib_layout = QVBoxLayout(lib_box)
+        self.lib_box = QGroupBox("My Library ([TITLE_ID] Game Name + metadata.json + index.json)")
+        lib_layout = QVBoxLayout(self.lib_box)
 
         lib_top = QHBoxLayout()
         btn_refresh_lib = QPushButton("Refresh Library")
@@ -478,7 +494,7 @@ class MainWindow(QMainWindow):
         self.staged_table.verticalHeader().setVisible(False)
         self.staged_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         lib_layout.addWidget(self.staged_table)
-        splitter.addWidget(lib_box)
+        splitter.addWidget(self.lib_box)
 
         # Bottom: Local PKGi Mirror (PS3 LAN Pull)
         lan_box = QGroupBox("Local PKGi Mirror (PS3 Pulls Directly Over LAN HTTP — No FTP Needed)")
@@ -1048,11 +1064,52 @@ class MainWindow(QMainWindow):
             token=self.settings.remote_api_token,
         )
 
+    def _on_top_mode_changed(self) -> None:
+        chosen = self.top_mode_combo.currentData() or "local"
+        if chosen == "remote":
+            url = self.set_remote_url.text().strip().rstrip("/") if hasattr(self, "set_remote_url") else self.settings.remote_server_url.strip().rstrip("/")
+            if not url:
+                self.top_mode_combo.blockSignals(True)
+                self.top_mode_combo.setCurrentIndex(0)
+                self.top_mode_combo.blockSignals(False)
+                self.tabs.setCurrentIndex(5)  # Jump to Settings tab
+                self._set_status("Enter your Remote Server URL (e.g. http://192.168.1.2:8089) in Settings first.")
+                return
+            self.settings.remote_server_url = url
+            if hasattr(self, "set_remote_token"):
+                self.settings.remote_api_token = self.set_remote_token.text().strip()
+        self.settings.backend_mode = chosen
+        self.settings.save()
+        self._remote_completed_ids.clear()
+        self._apply_backend_mode_ui()
+        self.refresh_staged_files()
+        if chosen == "remote":
+            self._poll_remote_queue()
+            self._set_status(f"Switched to Remote Mode ({self.settings.remote_server_url}).")
+        else:
+            self.dl_table.setRowCount(0)
+            self._dl_row_map.clear()
+            for task in self.downloader.get_tasks():
+                self._on_download_updated(task)
+            self._update_dl_tab_title()
+            self._set_status("Switched to Local Mode (This PC).")
+
     def _apply_backend_mode_ui(self) -> None:
         remote = self._is_remote_mode()
+        # Keep top switcher and Settings dropdown in sync without re-triggering handlers
+        for combo in (getattr(self, "top_mode_combo", None), getattr(self, "set_backend_mode", None)):
+            if combo is not None:
+                idx = combo.findData("remote" if remote else "local")
+                if idx >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+
         if remote:
             url = self.settings.remote_server_url.strip().rstrip("/")
             self.engine_badge.setText(f"Mode: Remote ({url})")
+            self.engine_badge.setStyleSheet("color: #38bdf8; font-weight: 600;")
+            self.lib_box.setTitle(f"My Library — Remote Server ({url})")
             self.btn_open_lib.setEnabled(False)
             self.lan_port_label.setVisible(False)
             self.lan_port_spin.setVisible(False)
@@ -1064,6 +1121,8 @@ class MainWindow(QMainWindow):
             self.smb_remote_notice.setVisible(True)
         else:
             self.engine_badge.setText(f"Mode: Local ({self.downloader.active_engine_label})")
+            self.engine_badge.setStyleSheet("")
+            self.lib_box.setTitle(f"My Library — Local ({self.staging_dir})")
             self.btn_open_lib.setEnabled(True)
             self.lan_port_label.setVisible(True)
             self.lan_port_spin.setVisible(True)
@@ -1093,7 +1152,20 @@ class MainWindow(QMainWindow):
         self.btn_test_remote.setEnabled(True)
         self._set_status(msg)
         if ok:
-            QMessageBox.information(self, "Remote Server Connected", msg)
+            # Automatically save & activate Remote Mode on successful connection!
+            self.settings.remote_server_url = self.set_remote_url.text().strip().rstrip("/")
+            self.settings.remote_api_token = self.set_remote_token.text().strip()
+            self.settings.backend_mode = "remote"
+            self.settings.save()
+            self._remote_completed_ids.clear()
+            self._apply_backend_mode_ui()
+            self.refresh_staged_files()
+            self._poll_remote_queue()
+            QMessageBox.information(
+                self,
+                "Remote Server Connected",
+                f"{msg}\n\nSwitched to Remote Mode automatically — downloads and My Library now run on the server.",
+            )
         else:
             QMessageBox.warning(self, "Remote Server Error", msg)
 
