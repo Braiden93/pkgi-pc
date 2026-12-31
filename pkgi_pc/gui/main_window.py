@@ -7,16 +7,17 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -27,9 +28,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
-    QSplitter,
-    QTabWidget,
+    QStackedWidget,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -76,6 +77,7 @@ from ..transfer import (
 )
 from .catalog_model import CatalogFilterProxyModel, CatalogTableModel
 from .dialogs import ItemDetailsDialog, PkgiConfigDialog
+from .icons import svg_icon, svg_pixmap
 from .theme import DARK_STYLESHEET
 
 
@@ -155,8 +157,9 @@ class MainWindow(QMainWindow):
             on_update=lambda task: self.signals.download_updated.emit(task),
         )
 
-        self.setWindowTitle(f"{__app_name__} v{__version__} — PlayStation Catalog, PySN & LAN Staging")
-        self.resize(1260, 780)
+        self.setWindowTitle(f"{__app_name__} v{__version__}")
+        self.resize(1340, 840)
+        self.setMinimumSize(1020, 680)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self._build_ui()
@@ -175,31 +178,158 @@ class MainWindow(QMainWindow):
         self._remote_timer.timeout.connect(self._poll_remote_queue)
         self._remote_timer.start(1200)
 
+    def _make_page_header(self, title: str, subtitle: str = "") -> tuple[QHBoxLayout, QVBoxLayout]:
+        """Build a consistent top page header row (title/subtitle on left, actions on right)."""
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        lbl = QLabel(title)
+        lbl.setObjectName("pageTitle")
+        title_row.addWidget(lbl)
+        left.addLayout(title_row)
+        if subtitle:
+            sub = QLabel(subtitle)
+            sub.setObjectName("pageSubtitle")
+            left.addWidget(sub)
+        row.addLayout(left)
+        row.addStretch()
+        return row, title_row
+
+    def _style_table(self, tbl: QTableWidget | QTableView, row_height: int = 36) -> None:
+        tbl.setAlternatingRowColors(True)
+        tbl.setShowGrid(False)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        tbl.verticalHeader().setVisible(False)
+        tbl.verticalHeader().setDefaultSectionSize(row_height)
+        tbl.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        tbl.horizontalHeader().setMinimumSectionSize(56)
+        if isinstance(tbl, QTableWidget):
+            tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(10, 10, 10, 8)
-        root_layout.setSpacing(8)
+        shell = QHBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
 
-        self.tabs = QTabWidget()
-        root_layout.addWidget(self.tabs, stretch=1)
+        # ---- Left Sidebar Rail ---- #
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(228)
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(14, 18, 14, 14)
+        sb_layout.setSpacing(6)
 
-        # Persistent Local / Remote mode switcher in the top-right of the tab bar
-        mode_corner = QWidget()
-        mode_layout = QHBoxLayout(mode_corner)
-        mode_layout.setContentsMargins(6, 2, 4, 2)
-        mode_layout.setSpacing(6)
-        mode_lbl = QLabel("Backend:")
-        mode_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
-        mode_layout.addWidget(mode_lbl)
-        self.top_mode_combo = QComboBox()
-        self.top_mode_combo.addItem("Local (This PC)", "local")
-        self.top_mode_combo.addItem("Remote Server", "remote")
-        self.top_mode_combo.setMinimumWidth(145)
-        self.top_mode_combo.currentIndexChanged.connect(self._on_top_mode_changed)
-        mode_layout.addWidget(self.top_mode_combo)
-        self.tabs.setCornerWidget(mode_corner, Qt.Corner.TopRightCorner)
+        # Brand header
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(svg_pixmap("brand", size=28))
+        logo.setFixedSize(28, 28)
+        brand_row.addWidget(logo)
+        brand_col = QVBoxLayout()
+        brand_col.setSpacing(0)
+        brand_title = QLabel(__app_name__)
+        brand_title.setObjectName("brandTitle")
+        brand_ver = QLabel(f"v{__version__}")
+        brand_ver.setObjectName("brandVersion")
+        brand_col.addWidget(brand_title)
+        brand_col.addWidget(brand_ver)
+        brand_row.addLayout(brand_col)
+        brand_row.addStretch()
+        sb_layout.addLayout(brand_row)
+        sb_layout.addSpacing(12)
+
+        # Primary navigation buttons
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        self.nav_buttons: list[QPushButton] = []
+
+        def _add_nav(idx: int, label: str, icon_name: str) -> QPushButton:
+            btn = QPushButton(f"  {label}")
+            btn.setObjectName("navBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setIcon(svg_icon(icon_name, "#7c8ca3", "#ffffff", 17))
+            btn.setIconSize(QSize(17, 17))
+            btn.clicked.connect(lambda _checked=False, i=idx: self.navigate_to(i))
+            self.nav_group.addButton(btn, idx)
+            self.nav_buttons.append(btn)
+            sb_layout.addWidget(btn)
+            return btn
+
+        self.nav_catalog = _add_nav(0, "Catalog", "catalog")
+        self.nav_pysn = _add_nav(1, "Updates && FW", "updates")
+        self.nav_downloads = _add_nav(2, "Downloads", "downloads")
+        self.nav_library = _add_nav(3, "My Library", "library")
+
+        sb_layout.addSpacing(6)
+        div = QFrame()
+        div.setObjectName("sidebarDivider")
+        sb_layout.addWidget(div)
+        sb_layout.addSpacing(6)
+
+        self.nav_smb = _add_nav(4, "SMB Archive", "smb")
+        self.nav_settings = _add_nav(5, "Settings", "settings")
+
+        sb_layout.addStretch()
+
+        # Backend Mode Card at bottom of sidebar
+        backend_card = QFrame()
+        backend_card.setObjectName("backendCard")
+        bc_layout = QVBoxLayout(backend_card)
+        bc_layout.setContentsMargins(10, 10, 10, 10)
+        bc_layout.setSpacing(8)
+
+        bc_hdr = QHBoxLayout()
+        bc_title = QLabel("Backend")
+        bc_title.setObjectName("mutedLabel")
+        bc_hdr.addWidget(bc_title)
+        bc_hdr.addStretch()
+        self.sidebar_mode_pill = QLabel("Local")
+        self.sidebar_mode_pill.setObjectName("modePillLocal")
+        bc_hdr.addWidget(self.sidebar_mode_pill)
+        bc_layout.addLayout(bc_hdr)
+
+        seg_frame = QFrame()
+        seg_frame.setObjectName("segmentedContainer")
+        seg_layout = QHBoxLayout(seg_frame)
+        seg_layout.setContentsMargins(2, 2, 2, 2)
+        seg_layout.setSpacing(2)
+        self.btn_mode_local = QPushButton("Local")
+        self.btn_mode_local.setObjectName("segBtn")
+        self.btn_mode_local.setCheckable(True)
+        self.btn_mode_local.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_local.clicked.connect(lambda: self._switch_backend_mode("local"))
+        self.btn_mode_remote = QPushButton("Remote")
+        self.btn_mode_remote.setObjectName("segBtn")
+        self.btn_mode_remote.setCheckable(True)
+        self.btn_mode_remote.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_remote.clicked.connect(lambda: self._switch_backend_mode("remote"))
+        seg_layout.addWidget(self.btn_mode_local)
+        seg_layout.addWidget(self.btn_mode_remote)
+        bc_layout.addWidget(seg_frame)
+
+        self.sidebar_backend_detail = QLabel(self.downloader.active_engine_label)
+        self.sidebar_backend_detail.setObjectName("mutedLabel")
+        self.sidebar_backend_detail.setWordWrap(True)
+        bc_layout.addWidget(self.sidebar_backend_detail)
+        sb_layout.addWidget(backend_card)
+
+        shell.addWidget(sidebar)
+
+        # ---- Right Main Area + Unified Footer ---- #
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+
+        self.pages = QStackedWidget()
+        right_col.addWidget(self.pages, stretch=1)
 
         self._build_catalog_tab()
         self._build_pysn_tab()
@@ -208,82 +338,129 @@ class MainWindow(QMainWindow):
         self._build_smb_archive_tab()
         self._build_settings_tab()
 
-        # Bottom persistent aggregate download bar
-        agg_bar = QHBoxLayout()
-        self.engine_badge = QLabel(f"Engine: {self.downloader.active_engine_label}")
-        self.agg_label = QLabel("Idle — 0 active downloads")
-        self.agg_progress = QProgressBar()
-        self.agg_progress.setMaximumWidth(280)
-        self.agg_progress.setValue(0)
-        self.agg_speed_label = QLabel("0.00 MB/s")
-        self.agg_speed_label.setMinimumWidth(90)
-        self.agg_speed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        agg_bar.addWidget(self.engine_badge)
-        agg_bar.addWidget(QLabel("|"))
-        agg_bar.addWidget(self.agg_label, stretch=1)
-        agg_bar.addWidget(self.agg_progress)
-        agg_bar.addWidget(self.agg_speed_label)
-        root_layout.addLayout(agg_bar)
+        # Unified Footer Activity Bar (replaces stacked QStatusBar + agg_bar)
+        footer = QFrame()
+        footer.setObjectName("footerBar")
+        footer.setFixedHeight(38)
+        f_layout = QHBoxLayout(footer)
+        f_layout.setContentsMargins(18, 0, 18, 0)
+        f_layout.setSpacing(12)
 
-        self.statusBar().showMessage(f"Ready — DB: {self.db_dir} | Staging: {self.staging_dir}")
+        self.status_label = QLabel("Ready")
+        self.status_label.setObjectName("mutedLabel")
+        f_layout.addWidget(self.status_label, stretch=1)
+
+        self.agg_label = QLabel("Idle")
+        self.agg_label.setObjectName("mutedLabel")
+        f_layout.addWidget(self.agg_label)
+
+        self.agg_progress = QProgressBar()
+        self.agg_progress.setFixedWidth(160)
+        self.agg_progress.setValue(0)
+        f_layout.addWidget(self.agg_progress)
+
+        self.agg_speed_label = QLabel("0.00 MB/s")
+        self.agg_speed_label.setObjectName("monoLabel")
+        self.agg_speed_label.setMinimumWidth(82)
+        self.agg_speed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        f_layout.addWidget(self.agg_speed_label)
+
+        right_col.addWidget(footer)
+        shell.addLayout(right_col, stretch=1)
+
+        self.statusBar().setVisible(False)
+        self.navigate_to(0)
+
+    def navigate_to(self, index: int) -> None:
+        if 0 <= index < self.pages.count():
+            self.pages.setCurrentIndex(index)
+            if index < len(self.nav_buttons):
+                self.nav_buttons[index].setChecked(True)
 
     # ------------------------------------------------------------------ #
-    # Tab 1: PKGi Catalog
+    # Page 0: PKGi Catalog
     # ------------------------------------------------------------------ #
     def _build_catalog_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setSpacing(8)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
 
-        # Filter bar
+        # Page header
+        hdr_row, title_row = self._make_page_header("Catalog")
+        self.catalog_count_label = QLabel("0 items")
+        self.catalog_count_label.setObjectName("countPill")
+        title_row.addWidget(self.catalog_count_label)
+        title_row.addStretch()
+
+        self.btn_import_db = QPushButton("Import DB")
+        self.btn_import_db.setObjectName("ghostButton")
+        self.btn_import_db.clicked.connect(self._import_db_file)
+        hdr_row.addWidget(self.btn_import_db)
+
+        self.btn_config = QPushButton("Sources")
+        self.btn_config.setObjectName("ghostButton")
+        self.btn_config.clicked.connect(self._open_config_dialog)
+        hdr_row.addWidget(self.btn_config)
+
+        self.btn_refresh_db = QPushButton("Refresh Online")
+        self.btn_refresh_db.setObjectName("ghostButton")
+        self.btn_refresh_db.setIcon(svg_icon("refresh", "#94a3b8", "#ffffff", 14))
+        self.btn_refresh_db.clicked.connect(self._refresh_online_dbs)
+        hdr_row.addWidget(self.btn_refresh_db)
+
+        self.btn_reload_local = QPushButton("Reload")
+        self.btn_reload_local.setObjectName("ghostButton")
+        self.btn_reload_local.clicked.connect(self.reload_catalog)
+        hdr_row.addWidget(self.btn_reload_local)
+        layout.addLayout(hdr_row)
+
+        # Unified Filter Card
+        filter_card = QFrame()
+        filter_card.setObjectName("card")
+        fc_layout = QVBoxLayout(filter_card)
+        fc_layout.setContentsMargins(14, 12, 14, 12)
+        fc_layout.setSpacing(10)
+
         top_row = QHBoxLayout()
+        top_row.setSpacing(10)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search name, Title ID (e.g. BLUS30001), Content ID, or description...")
+        self.search_input.setPlaceholderText("Search game name, Title ID (BLUS30001), Content ID, or description...")
         self.search_input.setClearButtonEnabled(True)
-        top_row.addWidget(self.search_input, stretch=2)
+        top_row.addWidget(self.search_input, stretch=3)
 
         self.cat_combo = QComboBox()
         for ct in ContentType:
-            self.cat_combo.addItem(ct.label, ct)
-        top_row.addWidget(QLabel("Category:"))
+            self.cat_combo.addItem("All Types" if ct == ContentType.ALL else ct.label, ct)
+        self.cat_combo.setMinimumWidth(140)
         top_row.addWidget(self.cat_combo)
 
         self.source_combo = QComboBox()
         self.source_combo.addItem("All Sources", "all")
         self.source_combo.addItem("PKGi DB Only", "pkgi")
-        self.source_combo.addItem("PySN Merged Only", "pysn")
+        self.source_combo.addItem("PySN Merged", "pysn")
+        self.source_combo.setMinimumWidth(130)
         top_row.addWidget(self.source_combo)
-        layout.addLayout(top_row)
+        fc_layout.addLayout(top_row)
 
-        # Regions + DB actions row
-        second_row = QHBoxLayout()
-        second_row.addWidget(QLabel("Regions:"))
-        self.region_checks: dict[Region, QCheckBox] = {}
+        pill_row = QHBoxLayout()
+        pill_row.setSpacing(6)
+        reg_lbl = QLabel("Regions:")
+        reg_lbl.setObjectName("mutedLabel")
+        pill_row.addWidget(reg_lbl)
+        self.region_checks: dict[Region, QPushButton] = {}
         for reg in (Region.USA, Region.EUR, Region.JPN, Region.ASA, Region.UNKNOWN):
-            cb = QCheckBox(reg.value)
-            cb.setChecked(True)
-            cb.stateChanged.connect(self._update_region_filter)
-            self.region_checks[reg] = cb
-            second_row.addWidget(cb)
-
-        second_row.addStretch()
-
-        self.btn_import_db = QPushButton("Import DB (.txt/.tsv)")
-        self.btn_import_db.clicked.connect(self._import_db_file)
-        second_row.addWidget(self.btn_import_db)
-
-        self.btn_config = QPushButton("DB Sources (config.txt)")
-        self.btn_config.clicked.connect(self._open_config_dialog)
-        second_row.addWidget(self.btn_config)
-
-        self.btn_refresh_db = QPushButton("Refresh Online DBs")
-        self.btn_refresh_db.clicked.connect(self._refresh_online_dbs)
-        second_row.addWidget(self.btn_refresh_db)
-
-        self.btn_reload_local = QPushButton("Reload Local")
-        self.btn_reload_local.clicked.connect(self.reload_catalog)
-        second_row.addWidget(self.btn_reload_local)
-        layout.addLayout(second_row)
+            pill = QPushButton(reg.value)
+            pill.setObjectName("filterPill")
+            pill.setCheckable(True)
+            pill.setChecked(True)
+            pill.setCursor(Qt.CursorShape.PointingHandCursor)
+            pill.toggled.connect(self._update_region_filter)
+            self.region_checks[reg] = pill
+            pill_row.addWidget(pill)
+        pill_row.addStretch()
+        fc_layout.addLayout(pill_row)
+        layout.addWidget(filter_card)
 
         # Virtualized catalog table
         self.catalog_model = CatalogTableModel(self)
@@ -293,18 +470,14 @@ class MainWindow(QMainWindow):
         self.catalog_view = QTableView()
         self.catalog_view.setModel(self.catalog_proxy)
         self.catalog_view.setSortingEnabled(True)
-        self.catalog_view.setAlternatingRowColors(True)
-        self.catalog_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.catalog_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.catalog_view.verticalHeader().setVisible(False)
-        self.catalog_view.verticalHeader().setDefaultSectionSize(28)
+        self._style_table(self.catalog_view, row_height=36)
         self.catalog_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.catalog_view.customContextMenuRequested.connect(self._show_catalog_context_menu)
         self.catalog_view.doubleClicked.connect(self._queue_selected_catalog_items)
 
         hdr = self.catalog_view.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((1, 100), (2, 230), (3, 85), (4, 65), (5, 95), (6, 55), (7, 110)):
+        for col, width in ((1, 108), (2, 285), (3, 86), (4, 68), (5, 96), (6, 56), (7, 105)):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.catalog_view.setColumnWidth(col, width)
 
@@ -312,19 +485,22 @@ class MainWindow(QMainWindow):
 
         # Bottom action bar
         action_row = QHBoxLayout()
-        self.catalog_count_label = QLabel("0 items")
-        action_row.addWidget(self.catalog_count_label)
+        action_row.setSpacing(8)
+        hint = QLabel("Double-click to queue · Right-click for FDM / details")
+        hint.setObjectName("mutedLabel")
+        action_row.addWidget(hint)
         action_row.addStretch()
 
         self.btn_details = QPushButton("Details")
+        self.btn_details.setObjectName("ghostButton")
         self.btn_details.clicked.connect(self._inspect_selected_item)
         action_row.addWidget(self.btn_details)
 
-        self.btn_check_updates = QPushButton("Check Official Updates (PySN)")
+        self.btn_check_updates = QPushButton("Check Updates (PySN)")
         self.btn_check_updates.clicked.connect(self._check_updates_for_selected)
         action_row.addWidget(self.btn_check_updates)
 
-        self.btn_queue_selected = QPushButton("Queue Selected for Download")
+        self.btn_queue_selected = QPushButton("Queue Selected")
         self.btn_queue_selected.setObjectName("primaryButton")
         self.btn_queue_selected.clicked.connect(self._queue_selected_catalog_items)
         action_row.addWidget(self.btn_queue_selected)
@@ -335,17 +511,29 @@ class MainWindow(QMainWindow):
         self.cat_combo.currentIndexChanged.connect(self._on_catalog_filter_changed)
         self.source_combo.currentIndexChanged.connect(self._on_catalog_filter_changed)
 
-        self.tabs.addTab(tab, "Catalog (PKGi)")
+        self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
-    # Tab 2: Official Updates & Firmware (PySN)
+    # Page 1: Official Updates & Firmware (PySN)
     # ------------------------------------------------------------------ #
     def _build_pysn_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setSpacing(8)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
 
-        ctrl_row = QHBoxLayout()
+        hdr_row, _ = self._make_page_header(
+            "Updates & Firmware",
+            "Official Sony CDN title updates, patches, and system firmware via PySN",
+        )
+        layout.addLayout(hdr_row)
+
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("card")
+        ctrl_row = QHBoxLayout(ctrl_card)
+        ctrl_row.setContentsMargins(14, 12, 14, 12)
+        ctrl_row.setSpacing(10)
+
         self.pysn_tid_input = QLineEdit()
         self.pysn_tid_input.setPlaceholderText("Title ID (e.g. BCUS98114, NPUB30001, CUSA00419, PCSA00017)")
         self.pysn_tid_input.returnPressed.connect(self._run_pysn_update_lookup)
@@ -353,446 +541,573 @@ class MainWindow(QMainWindow):
 
         self.pysn_console_combo = QComboBox()
         self.pysn_console_combo.addItems(["PS3", "PS4", "PS Vita", "PS5"])
-        ctrl_row.addWidget(QLabel("Console:"))
+        self.pysn_console_combo.setMinimumWidth(95)
         ctrl_row.addWidget(self.pysn_console_combo)
 
-        self.btn_pysn_updates = QPushButton("Lookup Title Updates")
+        self.btn_pysn_updates = QPushButton("Lookup Updates")
         self.btn_pysn_updates.setObjectName("primaryButton")
         self.btn_pysn_updates.clicked.connect(self._run_pysn_update_lookup)
         ctrl_row.addWidget(self.btn_pysn_updates)
 
-        self.btn_pysn_fw = QPushButton("Lookup Official Firmware")
+        self.btn_pysn_fw = QPushButton("Official Firmware")
         self.btn_pysn_fw.clicked.connect(self._run_pysn_firmware_lookup)
         ctrl_row.addWidget(self.btn_pysn_fw)
 
-        self.btn_pysn_rpcs3 = QPushButton("Scan RPCS3 games.yml")
+        self.btn_pysn_rpcs3 = QPushButton("Scan RPCS3")
+        self.btn_pysn_rpcs3.setObjectName("ghostButton")
         self.btn_pysn_rpcs3.clicked.connect(self._run_rpcs3_scan)
         ctrl_row.addWidget(self.btn_pysn_rpcs3)
-        layout.addLayout(ctrl_row)
+        layout.addWidget(ctrl_card)
 
         self.pysn_table = QTableWidget(0, 7)
         self.pysn_table.setHorizontalHeaderLabels(["Name", "Title ID", "Console", "Version", "Region", "Size", "Type"])
-        self.pysn_table.setAlternatingRowColors(True)
-        self.pysn_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.pysn_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.pysn_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.pysn_table.verticalHeader().setVisible(False)
+        self._style_table(self.pysn_table, row_height=36)
         self.pysn_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.pysn_table, stretch=1)
 
         btn_row = QHBoxLayout()
-        self.pysn_auto_merge_cb = QCheckBox("Auto-merge found items into main Catalog")
+        btn_row.setSpacing(8)
+        self.pysn_auto_merge_cb = QCheckBox("Auto-merge found items into Catalog")
         self.pysn_auto_merge_cb.setChecked(True)
         btn_row.addWidget(self.pysn_auto_merge_cb)
         btn_row.addStretch()
 
-        btn_merge = QPushButton("Merge Selected Into Catalog")
+        btn_merge = QPushButton("Merge Selected")
+        btn_merge.setObjectName("ghostButton")
         btn_merge.clicked.connect(self._merge_selected_pysn)
         btn_row.addWidget(btn_merge)
+
+        btn_q_all = QPushButton("Queue All")
+        btn_q_all.clicked.connect(self._queue_all_pysn)
+        btn_row.addWidget(btn_q_all)
 
         btn_q_sel = QPushButton("Queue Selected")
         btn_q_sel.setObjectName("primaryButton")
         btn_q_sel.clicked.connect(self._queue_selected_pysn)
         btn_row.addWidget(btn_q_sel)
-
-        btn_q_all = QPushButton("Queue All Found")
-        btn_q_all.clicked.connect(self._queue_all_pysn)
-        btn_row.addWidget(btn_q_all)
         layout.addLayout(btn_row)
 
         self.pysn_log = QPlainTextEdit()
         self.pysn_log.setReadOnly(True)
-        self.pysn_log.setMaximumHeight(110)
-        self.pysn_log.setPlaceholderText("PySN lookup log...")
+        self.pysn_log.setMaximumHeight(84)
+        self.pysn_log.setPlaceholderText("PySN lookup activity log...")
         layout.addWidget(self.pysn_log)
 
-        self.tabs.addTab(tab, "Official Updates & FW (PySN)")
+        self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
-    # Tab 3: Downloads Queue
+    # Page 2: Downloads Queue
     # ------------------------------------------------------------------ #
     def _build_downloads_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setSpacing(8)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
 
-        ctrl_row = QHBoxLayout()
-        btn_pause = QPushButton("Pause Selected")
+        hdr_row, title_row = self._make_page_header("Downloads")
+        self.dl_summary_pill = QLabel("0 queued")
+        self.dl_summary_pill.setObjectName("countPill")
+        title_row.addWidget(self.dl_summary_pill)
+        title_row.addStretch()
+
+        btn_pause = QPushButton("Pause")
         btn_pause.clicked.connect(lambda: self._control_selected_downloads("pause"))
-        ctrl_row.addWidget(btn_pause)
+        hdr_row.addWidget(btn_pause)
 
-        btn_resume = QPushButton("Resume / Retry Selected")
+        btn_resume = QPushButton("Resume")
         btn_resume.setObjectName("primaryButton")
         btn_resume.clicked.connect(lambda: self._control_selected_downloads("resume"))
-        ctrl_row.addWidget(btn_resume)
+        hdr_row.addWidget(btn_resume)
 
-        btn_cancel = QPushButton("Cancel Selected")
+        btn_cancel = QPushButton("Cancel")
         btn_cancel.setObjectName("dangerButton")
         btn_cancel.clicked.connect(lambda: self._control_selected_downloads("cancel"))
-        ctrl_row.addWidget(btn_cancel)
+        hdr_row.addWidget(btn_cancel)
 
         btn_clear = QPushButton("Clear Finished")
+        btn_clear.setObjectName("ghostButton")
         btn_clear.clicked.connect(self._clear_finished_downloads)
-        ctrl_row.addWidget(btn_clear)
+        hdr_row.addWidget(btn_clear)
 
-        ctrl_row.addStretch()
-
-        btn_open_staging = QPushButton("Open Staging Folder")
+        btn_open_staging = QPushButton("Open Folder")
+        btn_open_staging.setObjectName("ghostButton")
+        btn_open_staging.setIcon(svg_icon("folder", "#94a3b8", "#ffffff", 14))
         btn_open_staging.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.staging_dir))))
-        ctrl_row.addWidget(btn_open_staging)
-        layout.addLayout(ctrl_row)
+        hdr_row.addWidget(btn_open_staging)
+        layout.addLayout(hdr_row)
 
         self.dl_table = QTableWidget(0, 7)
-        self.dl_table.setHorizontalHeaderLabels(["Item", "Status", "Progress", "Size", "Speed", "ETA", "Notes / Verification"])
-        self.dl_table.setAlternatingRowColors(True)
-        self.dl_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.dl_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.dl_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.dl_table.verticalHeader().setVisible(False)
+        self.dl_table.setHorizontalHeaderLabels(["Item", "Status", "Progress", "Size", "Speed", "ETA", "Notes"])
+        self._style_table(self.dl_table, row_height=38)
         self.dl_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.dl_table.setColumnWidth(1, 100)
+        self.dl_table.setColumnWidth(1, 105)
         self.dl_table.setColumnWidth(2, 160)
         self.dl_table.setColumnWidth(3, 150)
         self.dl_table.setColumnWidth(4, 95)
-        self.dl_table.setColumnWidth(5, 70)
-        self.dl_table.setColumnWidth(6, 220)
+        self.dl_table.setColumnWidth(5, 72)
+        self.dl_table.setColumnWidth(6, 210)
         layout.addWidget(self.dl_table, stretch=1)
 
         self._dl_row_map: dict[str, int] = {}
-        self.tabs.addTab(tab, "Downloads (0)")
+        self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
-    # Tab 4: My Library & Local PKGi Mirror (PS3 LAN Pull)
+    # Page 3: My Library & PS3 Transfer Dock
     # ------------------------------------------------------------------ #
     def _build_library_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        layout.addWidget(splitter)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
 
-        # Top: My Library (unified local or remote game bundles)
-        self.lib_box = QGroupBox("My Library ([TITLE_ID] Game Name + metadata.json + index.json)")
-        lib_layout = QVBoxLayout(self.lib_box)
-
-        lib_top = QHBoxLayout()
-        btn_refresh_lib = QPushButton("Refresh Library")
-        btn_refresh_lib.clicked.connect(self.refresh_staged_files)
-        lib_top.addWidget(btn_refresh_lib)
-
-        self.btn_rebuild_lib = QPushButton("Rebuild index.json")
-        self.btn_rebuild_lib.clicked.connect(self._rebuild_library_index)
-        lib_top.addWidget(self.btn_rebuild_lib)
-
-        self.btn_open_lib = QPushButton("Open Folder")
-        self.btn_open_lib.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.staging_dir))))
-        lib_top.addWidget(self.btn_open_lib)
-
-        self.library_search_input = QLineEdit()
-        self.library_search_input.setPlaceholderText("Filter My Library by game name, Title ID, region, or update version...")
-        self.library_search_input.setClearButtonEnabled(True)
-        self.library_search_input.textChanged.connect(self._render_library_table)
-        lib_top.addWidget(self.library_search_input, stretch=1)
+        # Page header
+        hdr_row, title_row = self._make_page_header("My Library")
+        self.lib_mode_pill = QLabel("Local")
+        self.lib_mode_pill.setObjectName("modePillLocal")
+        title_row.addWidget(self.lib_mode_pill)
 
         self.staged_summary_label = QLabel("0 games")
-        lib_top.addWidget(self.staged_summary_label)
-        lib_layout.addLayout(lib_top)
+        self.staged_summary_label.setObjectName("countPill")
+        title_row.addWidget(self.staged_summary_label)
+        title_row.addStretch()
 
+        btn_refresh_lib = QPushButton("Refresh")
+        btn_refresh_lib.setObjectName("ghostButton")
+        btn_refresh_lib.setIcon(svg_icon("refresh", "#94a3b8", "#ffffff", 14))
+        btn_refresh_lib.clicked.connect(self.refresh_staged_files)
+        hdr_row.addWidget(btn_refresh_lib)
+
+        self.btn_rebuild_lib = QPushButton("Rebuild Index")
+        self.btn_rebuild_lib.setObjectName("ghostButton")
+        self.btn_rebuild_lib.clicked.connect(self._rebuild_library_index)
+        hdr_row.addWidget(self.btn_rebuild_lib)
+
+        self.btn_open_lib = QPushButton("Open Folder")
+        self.btn_open_lib.setObjectName("ghostButton")
+        self.btn_open_lib.setIcon(svg_icon("folder", "#94a3b8", "#ffffff", 14))
+        self.btn_open_lib.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.staging_dir))))
+        hdr_row.addWidget(self.btn_open_lib)
+        layout.addLayout(hdr_row)
+
+        # Search input
+        self.library_search_input = QLineEdit()
+        self.library_search_input.setPlaceholderText("Filter library by game name, Title ID, region, or update version...")
+        self.library_search_input.setClearButtonEnabled(True)
+        self.library_search_input.textChanged.connect(self._render_library_table)
+        layout.addWidget(self.library_search_input)
+
+        # Library table
         self.staged_table = QTableWidget(0, 7)
         self.staged_table.setHorizontalHeaderLabels(["Game", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
-        self.staged_table.setAlternatingRowColors(True)
-        self.staged_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.staged_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.staged_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.staged_table.verticalHeader().setVisible(False)
+        self._style_table(self.staged_table, row_height=36)
         self.staged_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        lib_layout.addWidget(self.staged_table)
-        splitter.addWidget(self.lib_box)
+        for col, w in ((1, 105), (2, 70), (3, 62), (4, 105), (5, 62), (6, 95)):
+            self.staged_table.setColumnWidth(col, w)
+        layout.addWidget(self.staged_table, stretch=1)
 
-        # Bottom: Local PKGi Mirror (PS3 LAN Pull)
-        lan_box = QGroupBox("Local PKGi Mirror (PS3 Pulls Directly Over LAN HTTP — No FTP Needed)")
-        lan_layout = QVBoxLayout(lan_box)
+        # Bottom PS3 Transfer Dock (clean segmented card: Direct FTP Push | LAN PKGi Mirror)
+        dock = QFrame()
+        dock.setObjectName("card")
+        dock_layout = QVBoxLayout(dock)
+        dock_layout.setContentsMargins(16, 12, 16, 12)
+        dock_layout.setSpacing(10)
 
-        self.lan_desc = QLabel(
-            "Serves your Library over HTTP with Range resume and auto-generates <code>pkgi.txt</code> "
-            "(with real Content IDs, names, updates, and RAP licenses from <code>metadata.json</code>) "
-            "so PKGi on your PS3 downloads directly at full LAN speed."
-        )
-        self.lan_desc.setWordWrap(True)
-        lan_layout.addWidget(self.lan_desc)
+        # Dock header: segmented mode switcher + shared PS3 connection fields
+        dock_top = QHBoxLayout()
+        dock_top.setSpacing(8)
 
-        mirror_ctrl_row = QHBoxLayout()
-        self.lan_port_label = QLabel("Local Mirror Port:")
-        mirror_ctrl_row.addWidget(self.lan_port_label)
-        self.lan_port_spin = QSpinBox()
-        self.lan_port_spin.setRange(1024, 65535)
-        self.lan_port_spin.setValue(self.settings.lan_server_port)
-        mirror_ctrl_row.addWidget(self.lan_port_spin)
+        dock_seg = QFrame()
+        dock_seg.setObjectName("segmentedContainer")
+        ds_layout = QHBoxLayout(dock_seg)
+        ds_layout.setContentsMargins(2, 2, 2, 2)
+        ds_layout.setSpacing(2)
 
-        self.btn_lan_toggle = QPushButton("Start Local Mirror")
-        self.btn_lan_toggle.setObjectName("primaryButton")
-        self.btn_lan_toggle.clicked.connect(self._toggle_lan_server)
-        mirror_ctrl_row.addWidget(self.btn_lan_toggle)
+        self.dock_mode_group = QButtonGroup(self)
+        self.dock_mode_group.setExclusive(True)
 
-        self.mirror_mode_label = QLabel("")
-        mirror_ctrl_row.addWidget(self.mirror_mode_label, stretch=1)
-        lan_layout.addLayout(mirror_ctrl_row)
+        self.btn_dock_ftp = QPushButton("PS3 FTP Push")
+        self.btn_dock_ftp.setObjectName("segBtn")
+        self.btn_dock_ftp.setCheckable(True)
+        self.btn_dock_ftp.setChecked(True)
+        self.btn_dock_ftp.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dock_ftp.clicked.connect(lambda: self.ps3_dock_stack.setCurrentIndex(0))
 
-        url_form = QFormLayout()
-        self.lan_url_display = QLineEdit()
-        self.lan_url_display.setReadOnly(True)
-        self.lan_url_display.setPlaceholderText("Mirror stopped (or connect to Remote Server in Settings)")
-        url_form.addRow("Mirror pkgi.txt URL:", self.lan_url_display)
+        self.btn_dock_mirror = QPushButton("LAN PKGi Mirror")
+        self.btn_dock_mirror.setObjectName("segBtn")
+        self.btn_dock_mirror.setCheckable(True)
+        self.btn_dock_mirror.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dock_mirror.clicked.connect(lambda: self.ps3_dock_stack.setCurrentIndex(1))
 
-        cfg_row = QHBoxLayout()
-        self.lan_config_line = QLineEdit()
-        self.lan_config_line.setReadOnly(True)
-        self.lan_config_line.setPlaceholderText("Paste this into /dev_hdd0/game/NP00PKGI3/USRDIR/config.txt on your PS3")
-        cfg_row.addWidget(self.lan_config_line, stretch=1)
+        self.dock_mode_group.addButton(self.btn_dock_ftp, 0)
+        self.dock_mode_group.addButton(self.btn_dock_mirror, 1)
+        ds_layout.addWidget(self.btn_dock_ftp)
+        ds_layout.addWidget(self.btn_dock_mirror)
+        dock_top.addWidget(dock_seg)
 
-        btn_copy_lan = QPushButton("Copy config.txt Line")
-        btn_copy_lan.clicked.connect(lambda: QApplication.clipboard().setText(self.lan_config_line.text()))
-        cfg_row.addWidget(btn_copy_lan)
-        url_form.addRow("PS3 PKGi config.txt:", cfg_row)
-        lan_layout.addLayout(url_form)
+        dock_top.addSpacing(8)
+        ps3_lbl = QLabel("PS3 IP:")
+        ps3_lbl.setObjectName("mutedLabel")
+        dock_top.addWidget(ps3_lbl)
 
-        # 1-click PS3 FTP: fast direct PKG+RAP push AND PKGi config.txt mirror swap/restore
-        ps3_swap_row = QHBoxLayout()
-        ps3_swap_row.addWidget(QLabel("PS3 FTP:"))
         self.ps3_ip_input = QLineEdit(self.settings.ps3_ftp_host)
-        self.ps3_ip_input.setPlaceholderText("PS3 IP (e.g. 192.168.1.50)")
-        ps3_swap_row.addWidget(self.ps3_ip_input, stretch=2)
+        self.ps3_ip_input.setPlaceholderText("192.168.1.50")
+        self.ps3_ip_input.setMinimumWidth(130)
+        dock_top.addWidget(self.ps3_ip_input, stretch=2)
 
         self.ps3_port_input = QSpinBox()
         self.ps3_port_input.setRange(1, 65535)
         self.ps3_port_input.setValue(self.settings.ps3_ftp_port)
-        ps3_swap_row.addWidget(self.ps3_port_input)
+        self.ps3_port_input.setFixedWidth(74)
+        dock_top.addWidget(self.ps3_port_input)
 
         self.ps3_user_input = QLineEdit(self.settings.ps3_ftp_user)
         self.ps3_user_input.setPlaceholderText("anonymous")
-        self.ps3_user_input.setMaximumWidth(95)
-        ps3_swap_row.addWidget(self.ps3_user_input)
+        self.ps3_user_input.setMaximumWidth(100)
+        dock_top.addWidget(self.ps3_user_input)
 
         self.ps3_pass_input = QLineEdit(self.settings.ps3_ftp_password)
         self.ps3_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ps3_pass_input.setPlaceholderText("pass")
-        self.ps3_pass_input.setMaximumWidth(80)
-        ps3_swap_row.addWidget(self.ps3_pass_input)
+        self.ps3_pass_input.setPlaceholderText("password")
+        self.ps3_pass_input.setMaximumWidth(86)
+        dock_top.addWidget(self.ps3_pass_input)
+        dock_layout.addLayout(dock_top)
 
-        self.btn_ps3_push_ftp = QPushButton("Push Selected -> PS3 FTP")
+        self.ps3_dock_stack = QStackedWidget()
+
+        # Sub-page 0: Direct PS3 FTP Push (Fast — default)
+        ftp_panel = QWidget()
+        fp_layout = QVBoxLayout(ftp_panel)
+        fp_layout.setContentsMargins(0, 2, 0, 0)
+        fp_layout.setSpacing(8)
+
+        ftp_row = QHBoxLayout()
+        ftp_row.setSpacing(10)
+        self.btn_ps3_push_ftp = QPushButton("Push Selected → PS3 FTP")
         self.btn_ps3_push_ftp.setObjectName("primaryButton")
-        self.btn_ps3_push_ftp.setToolTip("Transfer selected game PKG(s) -> /dev_hdd0/packages and RAP(s) -> /dev_hdd0/exdata (runs directly from server in Remote Mode)")
+        self.btn_ps3_push_ftp.setIcon(svg_icon("upload", "#ffffff", "#ffffff", 15))
+        self.btn_ps3_push_ftp.setToolTip(
+            "Transfer selected game PKG(s) → /dev_hdd0/packages and RAP(s) → /dev_hdd0/exdata "
+            "(runs directly from server in Remote Mode)"
+        )
         self.btn_ps3_push_ftp.clicked.connect(self._push_library_to_ps3_ftp)
-        ps3_swap_row.addWidget(self.btn_ps3_push_ftp)
+        ftp_row.addWidget(self.btn_ps3_push_ftp)
 
         self.btn_ps3_stop_ftp = QPushButton("Stop")
         self.btn_ps3_stop_ftp.setObjectName("dangerButton")
         self.btn_ps3_stop_ftp.setEnabled(False)
         self.btn_ps3_stop_ftp.clicked.connect(self._cancel_ps3_ftp)
-        ps3_swap_row.addWidget(self.btn_ps3_stop_ftp)
+        ftp_row.addWidget(self.btn_ps3_stop_ftp)
 
-        self.btn_ps3_apply_mirror = QPushButton("Switch PS3 -> Mirror")
+        self.ps3_ftp_status_label = QLabel("Idle · .pkg → /dev_hdd0/packages, .rap → /dev_hdd0/exdata")
+        self.ps3_ftp_status_label.setObjectName("mutedLabel")
+        ftp_row.addWidget(self.ps3_ftp_status_label, stretch=1)
+
+        self.ps3_ftp_progress = QProgressBar()
+        self.ps3_ftp_progress.setFixedWidth(220)
+        self.ps3_ftp_progress.setValue(0)
+        ftp_row.addWidget(self.ps3_ftp_progress)
+        fp_layout.addLayout(ftp_row)
+        self.ps3_dock_stack.addWidget(ftp_panel)
+
+        # Sub-page 1: LAN PKGi Mirror & 1-click PS3 config.txt swap
+        mirror_panel = QWidget()
+        mp_layout = QVBoxLayout(mirror_panel)
+        mp_layout.setContentsMargins(0, 2, 0, 0)
+        mp_layout.setSpacing(8)
+
+        m_row1 = QHBoxLayout()
+        m_row1.setSpacing(8)
+        self.lan_url_display = QLineEdit()
+        self.lan_url_display.setReadOnly(True)
+        self.lan_url_display.setPlaceholderText("Mirror stopped (or connect to Remote Server)")
+        m_row1.addWidget(self.lan_url_display, stretch=1)
+
+        self.lan_config_line = QLineEdit()
+        self.lan_config_line.setVisible(False)
+
+        btn_copy_lan = QPushButton("Copy config.txt")
+        btn_copy_lan.setObjectName("ghostButton")
+        btn_copy_lan.clicked.connect(lambda: QApplication.clipboard().setText(self.lan_config_line.text()))
+        m_row1.addWidget(btn_copy_lan)
+
+        self.btn_ps3_apply_mirror = QPushButton("Switch PS3 → Mirror")
+        self.btn_ps3_apply_mirror.setObjectName("primaryButton")
         self.btn_ps3_apply_mirror.clicked.connect(self._apply_mirror_to_ps3)
-        ps3_swap_row.addWidget(self.btn_ps3_apply_mirror)
+        m_row1.addWidget(self.btn_ps3_apply_mirror)
 
         self.btn_ps3_restore_cfg = QPushButton("Restore Config")
         self.btn_ps3_restore_cfg.clicked.connect(self._restore_ps3_config)
-        ps3_swap_row.addWidget(self.btn_ps3_restore_cfg)
-        lan_layout.addLayout(ps3_swap_row)
+        m_row1.addWidget(self.btn_ps3_restore_cfg)
+        mp_layout.addLayout(m_row1)
 
-        ftp_prog_row = QHBoxLayout()
-        self.ps3_ftp_status_label = QLabel("PS3 FTP idle (.pkg -> /dev_hdd0/packages, .rap -> /dev_hdd0/exdata)")
-        ftp_prog_row.addWidget(self.ps3_ftp_status_label, stretch=1)
-        self.ps3_ftp_progress = QProgressBar()
-        self.ps3_ftp_progress.setMaximumWidth(280)
-        self.ps3_ftp_progress.setValue(0)
-        ftp_prog_row.addWidget(self.ps3_ftp_progress)
-        lan_layout.addLayout(ftp_prog_row)
+        m_row2 = QHBoxLayout()
+        m_row2.setSpacing(8)
+        self.lan_port_label = QLabel("Local Mirror Port:")
+        self.lan_port_label.setObjectName("mutedLabel")
+        m_row2.addWidget(self.lan_port_label)
+        self.lan_port_spin = QSpinBox()
+        self.lan_port_spin.setRange(1024, 65535)
+        self.lan_port_spin.setValue(self.settings.lan_server_port)
+        self.lan_port_spin.setFixedWidth(84)
+        m_row2.addWidget(self.lan_port_spin)
 
-        splitter.addWidget(lan_box)
-        splitter.setSizes([410, 275])
-        self.tabs.addTab(tab, "My Library")
+        self.btn_lan_toggle = QPushButton("Start Local Mirror")
+        self.btn_lan_toggle.clicked.connect(self._toggle_lan_server)
+        m_row2.addWidget(self.btn_lan_toggle)
+
+        self.mirror_mode_label = QLabel("")
+        self.mirror_mode_label.setObjectName("mutedLabel")
+        m_row2.addWidget(self.mirror_mode_label, stretch=1)
+        mp_layout.addLayout(m_row2)
+        self.ps3_dock_stack.addWidget(mirror_panel)
+
+        dock_layout.addWidget(self.ps3_dock_stack)
+        layout.addWidget(dock)
+
+        self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
-    # Tab 5: SMB Archive (Optional Standalone Tab for Local Mode)
+    # Page 4: SMB Archive (Optional Standalone View)
     # ------------------------------------------------------------------ #
     def _build_smb_archive_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
+
+        hdr_row, title_row = self._make_page_header(
+            "SMB Archive",
+            "Direct SMB2/SMB3 share browser — no OS mount required",
+        )
+        self.archive_summary_label = QLabel("Not connected")
+        self.archive_summary_label.setObjectName("countPill")
+        title_row.addWidget(self.archive_summary_label)
+        title_row.addStretch()
+
+        self.btn_smb_test = QPushButton("Test SMB")
+        self.btn_smb_test.setObjectName("ghostButton")
+        self.btn_smb_test.clicked.connect(self._test_smb_connection)
+        hdr_row.addWidget(self.btn_smb_test)
+
+        self.btn_load_arch = QPushButton("Load Index")
+        self.btn_load_arch.setObjectName("ghostButton")
+        self.btn_load_arch.clicked.connect(self.refresh_archive_index)
+        hdr_row.addWidget(self.btn_load_arch)
+
+        self.btn_rebuild_arch = QPushButton("Rebuild Index")
+        self.btn_rebuild_arch.setObjectName("ghostButton")
+        self.btn_rebuild_arch.clicked.connect(self._rebuild_archive_index)
+        hdr_row.addWidget(self.btn_rebuild_arch)
+        layout.addLayout(hdr_row)
 
         self.smb_remote_notice = QLabel(
             "Remote Backend Mode is active — your Remote Server's My Library IS your archive. "
-            "This tab is only needed if you also want to browse or copy bundles to a separate SMB share."
+            "Use this page only if you also want to browse or sync a separate SMB share."
         )
+        self.smb_remote_notice.setObjectName("noticeBanner")
         self.smb_remote_notice.setWordWrap(True)
-        self.smb_remote_notice.setStyleSheet("color: #60a5fa; padding: 4px 6px;")
         self.smb_remote_notice.setVisible(False)
         layout.addWidget(self.smb_remote_notice)
 
-        archive_box = QGroupBox("Direct SMB2/SMB3 Archive (No OS Mount Required)")
-        archive_layout = QVBoxLayout(archive_box)
+        conn_card = QFrame()
+        conn_card.setObjectName("card")
+        cc_layout = QVBoxLayout(conn_card)
+        cc_layout.setContentsMargins(14, 12, 14, 12)
+        cc_layout.setSpacing(8)
 
         smb_row1 = QHBoxLayout()
-        smb_row1.addWidget(QLabel("SMB Host:"))
+        smb_row1.setSpacing(8)
         self.smb_host_input = QLineEdit(self.settings.smb_host)
-        self.smb_host_input.setPlaceholderText("192.168.1.2 (or smb://host/share/path)")
-        smb_row1.addWidget(self.smb_host_input, stretch=2)
+        self.smb_host_input.setPlaceholderText("Host (e.g. 192.168.1.2 or smb://host/share/path)")
+        smb_row1.addWidget(self.smb_host_input, stretch=3)
 
-        smb_row1.addWidget(QLabel("Port:"))
         self.smb_port_input = QSpinBox()
         self.smb_port_input.setRange(1, 65535)
         self.smb_port_input.setValue(self.settings.smb_port)
+        self.smb_port_input.setFixedWidth(74)
         smb_row1.addWidget(self.smb_port_input)
 
-        smb_row1.addWidget(QLabel("Share:"))
         self.smb_share_input = QLineEdit(self.settings.smb_share)
-        self.smb_share_input.setPlaceholderText("drive4")
+        self.smb_share_input.setPlaceholderText("Share (drive4)")
         smb_row1.addWidget(self.smb_share_input, stretch=1)
 
-        smb_row1.addWidget(QLabel("Path:"))
         self.smb_path_input = QLineEdit(self.settings.smb_path)
-        self.smb_path_input.setPlaceholderText("ps3/PKGi")
+        self.smb_path_input.setPlaceholderText("Subpath (ps3/PKGi)")
         smb_row1.addWidget(self.smb_path_input, stretch=2)
-        archive_layout.addLayout(smb_row1)
 
-        smb_row2 = QHBoxLayout()
-        smb_row2.addWidget(QLabel("User:"))
         self.smb_user_input = QLineEdit(self.settings.smb_username)
-        self.smb_user_input.setPlaceholderText("thunder (blank = guest)")
-        smb_row2.addWidget(self.smb_user_input, stretch=1)
+        self.smb_user_input.setPlaceholderText("User")
+        self.smb_user_input.setMaximumWidth(110)
+        smb_row1.addWidget(self.smb_user_input)
 
-        smb_row2.addWidget(QLabel("Pass:"))
         self.smb_pass_input = QLineEdit(self.settings.smb_password)
         self.smb_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
-        smb_row2.addWidget(self.smb_pass_input, stretch=1)
-
-        self.btn_smb_test = QPushButton("Test SMB")
-        self.btn_smb_test.clicked.connect(self._test_smb_connection)
-        smb_row2.addWidget(self.btn_smb_test)
-
-        self.btn_load_arch = QPushButton("Load Index")
-        self.btn_load_arch.clicked.connect(self.refresh_archive_index)
-        smb_row2.addWidget(self.btn_load_arch)
-
-        self.btn_rebuild_arch = QPushButton("Rebuild index.json")
-        self.btn_rebuild_arch.clicked.connect(self._rebuild_archive_index)
-        smb_row2.addWidget(self.btn_rebuild_arch)
-        archive_layout.addLayout(smb_row2)
+        self.smb_pass_input.setPlaceholderText("Pass")
+        self.smb_pass_input.setMaximumWidth(110)
+        smb_row1.addWidget(self.smb_pass_input)
+        cc_layout.addLayout(smb_row1)
 
         smb_push_row = QHBoxLayout()
-        self.btn_archive_sel = QPushButton("Upload Selected from My Library -> SMB")
-        self.btn_archive_sel.setObjectName("primaryButton")
-        self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
-        smb_push_row.addWidget(self.btn_archive_sel)
+        smb_push_row.setSpacing(10)
+        self.archive_search_input = QLineEdit()
+        self.archive_search_input.setPlaceholderText("Filter SMB archive by game name, Title ID, region, or update...")
+        self.archive_search_input.setClearButtonEnabled(True)
+        self.archive_search_input.textChanged.connect(self._render_archive_table)
+        smb_push_row.addWidget(self.archive_search_input, stretch=1)
 
-        self.btn_archive_all = QPushButton("Upload All Local -> SMB")
+        self.archive_move_cb = QCheckBox("Move (delete local)")
+        self.archive_move_cb.setChecked(self.settings.archive_move_files)
+        smb_push_row.addWidget(self.archive_move_cb)
+
+        self.btn_archive_all = QPushButton("Upload All")
         self.btn_archive_all.clicked.connect(lambda: self._start_archive_transfer(selected_only=False))
         smb_push_row.addWidget(self.btn_archive_all)
 
-        self.archive_move_cb = QCheckBox("Move (delete local after upload)")
-        self.archive_move_cb.setChecked(self.settings.archive_move_files)
-        smb_push_row.addWidget(self.archive_move_cb)
-        smb_push_row.addStretch()
-        self.archive_summary_label = QLabel("Set SMB Host & Share")
-        smb_push_row.addWidget(self.archive_summary_label)
-        archive_layout.addLayout(smb_push_row)
-
-        self.archive_search_input = QLineEdit()
-        self.archive_search_input.setPlaceholderText("Filter SMB archive by game name, Title ID, region, or update version...")
-        self.archive_search_input.setClearButtonEnabled(True)
-        self.archive_search_input.textChanged.connect(self._render_archive_table)
-        archive_layout.addWidget(self.archive_search_input)
+        self.btn_archive_sel = QPushButton("Upload Selected → SMB")
+        self.btn_archive_sel.setObjectName("primaryButton")
+        self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
+        smb_push_row.addWidget(self.btn_archive_sel)
+        cc_layout.addLayout(smb_push_row)
+        layout.addWidget(conn_card)
 
         self.archive_table = QTableWidget(0, 7)
         self.archive_table.setHorizontalHeaderLabels(["Game", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
-        self.archive_table.setAlternatingRowColors(True)
-        self.archive_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.archive_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.archive_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.archive_table.verticalHeader().setVisible(False)
+        self._style_table(self.archive_table, row_height=36)
         self.archive_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        archive_layout.addWidget(self.archive_table, stretch=1)
+        layout.addWidget(self.archive_table, stretch=1)
 
         self.smb_progress = QProgressBar()
-        archive_layout.addWidget(self.smb_progress)
+        layout.addWidget(self.smb_progress)
 
         self.transfer_log = QPlainTextEdit()
         self.transfer_log.setReadOnly(True)
-        self.transfer_log.setMaximumHeight(110)
-        archive_layout.addWidget(self.transfer_log)
+        self.transfer_log.setMaximumHeight(80)
+        self.transfer_log.setPlaceholderText("SMB transfer activity log...")
+        layout.addWidget(self.transfer_log)
 
-        layout.addWidget(archive_box)
-        self.tabs.addTab(tab, "SMB Archive")
+        self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
-    # Tab 6: Settings
+    # Page 5: Settings (Clean 3-Card Scrollable Layout)
     # ------------------------------------------------------------------ #
     def _build_settings_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        form = QFormLayout()
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
 
+        hdr_row, _ = self._make_page_header(
+            "Settings",
+            "Configure remote backend, storage paths, and multi-connection download engine",
+        )
+        save_btn = QPushButton("Save && Apply")
+        save_btn.setObjectName("primaryButton")
+        save_btn.clicked.connect(self._save_settings)
+        hdr_row.addWidget(save_btn)
+        layout.addLayout(hdr_row)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        c_layout = QVBoxLayout(container)
+        c_layout.setContentsMargins(0, 0, 0, 8)
+        c_layout.setSpacing(14)
+
+        def _row_lbl(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setFixedWidth(136)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            return lbl
+
+        def _make_card(title: str) -> tuple[QFrame, QFormLayout]:
+            card = QFrame()
+            card.setObjectName("card")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(18, 14, 18, 16)
+            v.setSpacing(12)
+            t_lbl = QLabel(title)
+            t_lbl.setObjectName("sectionTitle")
+            v.addWidget(t_lbl)
+            f = QFormLayout()
+            f.setSpacing(10)
+            f.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            v.addLayout(f)
+            return card, f
+
+        # Card 1: Backend & Remote Server
+        card1, f1 = _make_card("Backend & Remote Server")
         self.set_backend_mode = QComboBox()
         self.set_backend_mode.addItem("Local (Download & Serve from This PC)", "local")
         self.set_backend_mode.addItem("Remote Server (pkgi-pc-server CLI Backend)", "remote")
         mode_idx = self.set_backend_mode.findData(self.settings.backend_mode)
         if mode_idx >= 0:
             self.set_backend_mode.setCurrentIndex(mode_idx)
-        form.addRow("Backend Mode:", self.set_backend_mode)
+        f1.addRow(_row_lbl("Backend Mode:"), self.set_backend_mode)
 
         remote_row = QHBoxLayout()
+        remote_row.setSpacing(8)
         self.set_remote_url = QLineEdit(self.settings.remote_server_url)
         self.set_remote_url.setPlaceholderText("http://192.168.1.2:8089")
         remote_row.addWidget(self.set_remote_url, stretch=2)
-        remote_row.addWidget(QLabel("Token:"))
         self.set_remote_token = QLineEdit(self.settings.remote_api_token)
         self.set_remote_token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.set_remote_token.setPlaceholderText("(optional)")
+        self.set_remote_token.setPlaceholderText("API token (optional)")
         remote_row.addWidget(self.set_remote_token, stretch=1)
-        self.btn_test_remote = QPushButton("Test Remote")
+        self.btn_test_remote = QPushButton("Test && Connect")
         self.btn_test_remote.clicked.connect(self._test_remote_server)
         remote_row.addWidget(self.btn_test_remote)
-        form.addRow("Remote Backend:", remote_row)
+        f1.addRow(_row_lbl("Remote Server:"), remote_row)
+        c_layout.addWidget(card1)
 
+        # Card 2: Storage & Paths
+        card2, f2 = _make_card("Storage & Targets")
         db_row = QHBoxLayout()
+        db_row.setSpacing(8)
         self.set_db_dir = QLineEdit(self.settings.pkgi_dir)
         btn_browse_db = QPushButton("Browse...")
+        btn_browse_db.setObjectName("ghostButton")
         btn_browse_db.clicked.connect(lambda: self._pick_dir(self.set_db_dir))
         db_row.addWidget(self.set_db_dir)
         db_row.addWidget(btn_browse_db)
-        form.addRow("PKGi DB Directory:", db_row)
+        f2.addRow(_row_lbl("PKGi DB Folder:"), db_row)
 
         stg_row = QHBoxLayout()
+        stg_row.setSpacing(8)
         self.set_staging_dir = QLineEdit(self.settings.staging_dir)
         btn_browse_stg = QPushButton("Browse...")
+        btn_browse_stg.setObjectName("ghostButton")
         btn_browse_stg.clicked.connect(lambda: self._pick_dir(self.set_staging_dir))
         stg_row.addWidget(self.set_staging_dir)
         stg_row.addWidget(btn_browse_stg)
-        form.addRow("My Library Directory (Local):", stg_row)
+        f2.addRow(_row_lbl("Local Library:"), stg_row)
 
         smb_cfg_row = QHBoxLayout()
+        smb_cfg_row.setSpacing(8)
         self.set_smb_host = QLineEdit(self.settings.smb_host)
-        self.set_smb_host.setPlaceholderText("192.168.1.2")
+        self.set_smb_host.setPlaceholderText("Host (192.168.1.2)")
         self.set_smb_share = QLineEdit(self.settings.smb_share)
-        self.set_smb_share.setPlaceholderText("drive4")
+        self.set_smb_share.setPlaceholderText("Share (drive4)")
         self.set_smb_path = QLineEdit(self.settings.smb_path)
-        self.set_smb_path.setPlaceholderText("ps3/PKGi")
-        smb_cfg_row.addWidget(QLabel("Host:"))
+        self.set_smb_path.setPlaceholderText("Path (ps3/PKGi)")
         smb_cfg_row.addWidget(self.set_smb_host, stretch=2)
-        smb_cfg_row.addWidget(QLabel("Share:"))
         smb_cfg_row.addWidget(self.set_smb_share, stretch=1)
-        smb_cfg_row.addWidget(QLabel("Path:"))
         smb_cfg_row.addWidget(self.set_smb_path, stretch=2)
-        form.addRow("SMB Archive Target:", smb_cfg_row)
+        f2.addRow(_row_lbl("SMB Default:"), smb_cfg_row)
 
         rpcs3_row = QHBoxLayout()
+        rpcs3_row.setSpacing(8)
         self.set_rpcs3_yml = QLineEdit(self.settings.rpcs3_games_yml)
         self.set_rpcs3_yml.setPlaceholderText("~/.config/rpcs3/games.yml (optional)")
         btn_browse_rpcs3 = QPushButton("Browse...")
+        btn_browse_rpcs3.setObjectName("ghostButton")
         btn_browse_rpcs3.clicked.connect(self._pick_rpcs3_yml)
         rpcs3_row.addWidget(self.set_rpcs3_yml)
         rpcs3_row.addWidget(btn_browse_rpcs3)
-        form.addRow("RPCS3 games.yml:", rpcs3_row)
+        f2.addRow(_row_lbl("RPCS3 games.yml:"), rpcs3_row)
+        c_layout.addWidget(card2)
 
+        # Card 3: Download Engine & Verification
+        card3, f3 = _make_card("Download Engine & Verification")
         self.set_engine_combo = QComboBox()
         self.set_engine_combo.addItem("aria2c (Embedded Multi-Connection)", "aria2")
         self.set_engine_combo.addItem("Free Download Manager (External FDM)", "fdm")
@@ -800,45 +1115,48 @@ class MainWindow(QMainWindow):
         eng_idx = self.set_engine_combo.findData(self.settings.download_engine)
         if eng_idx >= 0:
             self.set_engine_combo.setCurrentIndex(eng_idx)
-        form.addRow("Download Engine:", self.set_engine_combo)
+        f3.addRow(_row_lbl("Engine:"), self.set_engine_combo)
 
+        perf_row = QHBoxLayout()
+        perf_row.setSpacing(12)
+        perf_row.addWidget(QLabel("Connections/File:"))
         self.set_connections = QSpinBox()
         self.set_connections.setRange(1, 16)
         self.set_connections.setValue(self.settings.connections_per_file)
-        form.addRow("Connections per File (aria2c):", self.set_connections)
+        perf_row.addWidget(self.set_connections)
 
+        perf_row.addWidget(QLabel("Max Concurrent:"))
         self.set_concurrency = QSpinBox()
         self.set_concurrency.setRange(1, 16)
         self.set_concurrency.setValue(self.settings.max_concurrent_downloads)
-        form.addRow("Max Concurrent Downloads:", self.set_concurrency)
+        perf_row.addWidget(self.set_concurrency)
 
+        perf_row.addWidget(QLabel("Chunk KB:"))
         self.set_chunk_kb = QSpinBox()
         self.set_chunk_kb.setRange(16, 4096)
         self.set_chunk_kb.setValue(self.settings.chunk_size_kb)
-        form.addRow("HTTP Chunk Size (KB):", self.set_chunk_kb)
+        perf_row.addWidget(self.set_chunk_kb)
+        perf_row.addStretch()
+        f3.addRow(_row_lbl("Concurrency:"), perf_row)
 
         self.set_verify = QCheckBox("Verify SHA-256 / Sony PS3-PKG SHA-1 checksums after download")
         self.set_verify.setChecked(self.settings.verify_hashes)
-        form.addRow("", self.set_verify)
+        f3.addRow(_row_lbl(""), self.set_verify)
 
         self.set_rap = QCheckBox("Auto-generate 16-byte .rap files inside each game bundle's exdata/")
         self.set_rap.setChecked(self.settings.auto_generate_rap)
-        form.addRow("", self.set_rap)
+        f3.addRow(_row_lbl(""), self.set_rap)
 
         self.set_combine_ps4 = QCheckBox("Auto-merge PySN PS4 split PKG pieces into a single .pkg")
         self.set_combine_ps4.setChecked(self.settings.combine_ps4_pieces)
-        form.addRow("", self.set_combine_ps4)
+        f3.addRow(_row_lbl(""), self.set_combine_ps4)
+        c_layout.addWidget(card3)
 
-        layout.addLayout(form)
+        c_layout.addStretch()
+        scroll.setWidget(container)
+        layout.addWidget(scroll, stretch=1)
 
-        save_btn = QPushButton("Save & Apply Settings")
-        save_btn.setObjectName("primaryButton")
-        save_btn.setMaximumWidth(220)
-        save_btn.clicked.connect(self._save_settings)
-        layout.addWidget(save_btn)
-        layout.addStretch()
-
-        self.tabs.addTab(tab, "Settings")
+        self.pages.addWidget(page)
 
     # ------------------------------------------------------------------ #
     # Catalog Actions
@@ -1129,15 +1447,18 @@ class MainWindow(QMainWindow):
             token=self.settings.remote_api_token,
         )
 
-    def _on_top_mode_changed(self) -> None:
-        chosen = self.top_mode_combo.currentData() or "local"
+    def _switch_backend_mode(self, chosen: str) -> None:
+        chosen = "remote" if chosen == "remote" else "local"
         if chosen == "remote":
-            url = self.set_remote_url.text().strip().rstrip("/") if hasattr(self, "set_remote_url") else self.settings.remote_server_url.strip().rstrip("/")
+            url = (
+                self.set_remote_url.text().strip().rstrip("/")
+                if hasattr(self, "set_remote_url")
+                else self.settings.remote_server_url.strip().rstrip("/")
+            )
             if not url:
-                self.top_mode_combo.blockSignals(True)
-                self.top_mode_combo.setCurrentIndex(0)
-                self.top_mode_combo.blockSignals(False)
-                self.tabs.setCurrentIndex(5)  # Jump to Settings tab
+                self.btn_mode_local.setChecked(True)
+                self.btn_mode_remote.setChecked(False)
+                self.navigate_to(5)  # Jump to Settings page
                 self._set_status("Enter your Remote Server URL (e.g. http://192.168.1.2:8089) in Settings first.")
                 return
             self.settings.remote_server_url = url
@@ -1161,33 +1482,44 @@ class MainWindow(QMainWindow):
 
     def _apply_backend_mode_ui(self) -> None:
         remote = self._is_remote_mode()
-        # Keep top switcher and Settings dropdown in sync without re-triggering handlers
-        for combo in (getattr(self, "top_mode_combo", None), getattr(self, "set_backend_mode", None)):
-            if combo is not None:
-                idx = combo.findData("remote" if remote else "local")
-                if idx >= 0:
-                    combo.blockSignals(True)
-                    combo.setCurrentIndex(idx)
-                    combo.blockSignals(False)
+        # Keep sidebar segmented toggle and Settings dropdown in sync
+        self.btn_mode_local.blockSignals(True)
+        self.btn_mode_remote.blockSignals(True)
+        self.btn_mode_local.setChecked(not remote)
+        self.btn_mode_remote.setChecked(remote)
+        self.btn_mode_local.blockSignals(False)
+        self.btn_mode_remote.blockSignals(False)
+
+        if hasattr(self, "set_backend_mode"):
+            idx = self.set_backend_mode.findData("remote" if remote else "local")
+            if idx >= 0:
+                self.set_backend_mode.blockSignals(True)
+                self.set_backend_mode.setCurrentIndex(idx)
+                self.set_backend_mode.blockSignals(False)
 
         if remote:
             url = self.settings.remote_server_url.strip().rstrip("/")
-            self.engine_badge.setText(f"Mode: Remote ({url})")
-            self.engine_badge.setStyleSheet("color: #38bdf8; font-weight: 600;")
-            self.lib_box.setTitle(f"My Library — Remote Server ({url})")
+            short_host = url.replace("http://", "").replace("https://", "")
+            self.sidebar_mode_pill.setText("Remote")
+            self.sidebar_mode_pill.setObjectName("modePillRemote")
+            self.sidebar_backend_detail.setText(short_host or "Remote server")
+            self.lib_mode_pill.setText(f"Remote · {short_host}")
+            self.lib_mode_pill.setObjectName("modePillRemote")
             self.btn_open_lib.setEnabled(False)
             self.lan_port_label.setVisible(False)
             self.lan_port_spin.setVisible(False)
             self.btn_lan_toggle.setVisible(False)
-            self.mirror_mode_label.setText("Remote PKGi Mirror is hosted directly by pkgi-pc-server (always on).")
+            self.mirror_mode_label.setText("Hosted directly by pkgi-pc-server (always on).")
             mirror = self._remote_mirror_url or f"{url}/pkgi.txt"
             self.lan_url_display.setText(mirror)
             self.lan_config_line.setText(f"url {mirror}")
             self.smb_remote_notice.setVisible(True)
         else:
-            self.engine_badge.setText(f"Mode: Local ({self.downloader.active_engine_label})")
-            self.engine_badge.setStyleSheet("")
-            self.lib_box.setTitle(f"My Library — Local ({self.staging_dir})")
+            self.sidebar_mode_pill.setText("Local")
+            self.sidebar_mode_pill.setObjectName("modePillLocal")
+            self.sidebar_backend_detail.setText(self.downloader.active_engine_label)
+            self.lib_mode_pill.setText("Local")
+            self.lib_mode_pill.setObjectName("modePillLocal")
             self.btn_open_lib.setEnabled(True)
             self.lan_port_label.setVisible(True)
             self.lan_port_spin.setVisible(True)
@@ -1200,6 +1532,11 @@ class MainWindow(QMainWindow):
                 self.lan_url_display.setText("")
                 self.lan_config_line.setText("")
             self.smb_remote_notice.setVisible(False)
+
+        # Re-polish dynamic objectName pills so QSS updates immediately
+        for lbl in (self.sidebar_mode_pill, self.lib_mode_pill):
+            lbl.style().unpolish(lbl)
+            lbl.style().polish(lbl)
 
     def _test_remote_server(self) -> None:
         url = self.set_remote_url.text().strip()
@@ -1314,14 +1651,14 @@ class MainWindow(QMainWindow):
         dl = int(stats.get("downloaded_bytes", 0))
         tot = int(stats.get("total_bytes", 0))
         speed = float(stats.get("speed_bps", 0.0))
-        self.tabs.setTabText(2, f"Downloads ({active}/{len(tasks)})" if tasks else "Downloads (0)")
+        self._set_downloads_badge(active, len(tasks))
         if active > 0:
-            self.agg_label.setText(f"Remote downloading {active} file(s) — {format_bytes(dl)} / {format_bytes(tot)}")
+            self.agg_label.setText(f"Remote: {active} active · {format_bytes(dl)} / {format_bytes(tot)}")
             pct = int((dl / tot) * 100) if tot > 0 else 0
             self.agg_progress.setValue(min(100, pct))
             self.agg_speed_label.setText(f"{speed / (1024 * 1024):.2f} MB/s")
         else:
-            self.agg_label.setText("Remote idle — 0 active downloads")
+            self.agg_label.setText("Remote idle")
             self.agg_progress.setValue(100 if tot > 0 and dl >= tot else 0)
             self.agg_speed_label.setText("0.00 MB/s")
 
@@ -1462,24 +1799,32 @@ class MainWindow(QMainWindow):
             self._on_download_updated(task)
         self._update_dl_tab_title()
 
+    def _set_downloads_badge(self, active: int, total: int) -> None:
+        if total > 0:
+            self.nav_downloads.setText(f"  Downloads  ({active}/{total})")
+            self.dl_summary_pill.setText(f"{active} active · {total} total")
+        else:
+            self.nav_downloads.setText("  Downloads")
+            self.dl_summary_pill.setText("0 queued")
+
     def _update_dl_tab_title(self) -> None:
         if self._is_remote_mode():
             return
         tasks = self.downloader.get_tasks()
         active = sum(1 for t in tasks if t.status in (DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING, DownloadStatus.MERGING, DownloadStatus.VERIFYING))
-        self.tabs.setTabText(2, f"Downloads ({active}/{len(tasks)})" if tasks else "Downloads (0)")
+        self._set_downloads_badge(active, len(tasks))
 
     def _refresh_aggregate_bar(self) -> None:
         if self._is_remote_mode():
             return
         dl, tot, speed, active = self.downloader.aggregate_stats()
         if active > 0:
-            self.agg_label.setText(f"Downloading {active} file(s) — {format_bytes(dl)} / {format_bytes(tot)}")
+            self.agg_label.setText(f"Downloading {active} · {format_bytes(dl)} / {format_bytes(tot)}")
             pct = int((dl / tot) * 100) if tot > 0 else 0
             self.agg_progress.setValue(min(100, pct))
             self.agg_speed_label.setText(f"{speed / (1024 * 1024):.2f} MB/s")
         else:
-            self.agg_label.setText("Idle — 0 active downloads")
+            self.agg_label.setText("Idle")
             self.agg_progress.setValue(100 if tot > 0 and dl >= tot else 0)
             self.agg_speed_label.setText("0.00 MB/s")
 
@@ -2058,7 +2403,8 @@ class MainWindow(QMainWindow):
         self._set_status("Settings saved and applied.")
 
     def _set_status(self, message: str) -> None:
-        self.statusBar().showMessage(message)
+        if hasattr(self, "status_label"):
+            self.status_label.setText(message)
 
     def closeEvent(self, event) -> None:
         self.lan_server.stop()
