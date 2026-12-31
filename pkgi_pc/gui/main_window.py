@@ -79,7 +79,7 @@ from ..transfer import (
 from .catalog_model import CatalogFilterProxyModel, CatalogTableModel
 from .dialogs import ItemDetailsDialog, PkgiConfigDialog
 from .icons import svg_icon, svg_pixmap
-from .theme import DARK_STYLESHEET
+from .theme import THEMES, build_stylesheet, get_theme_palette
 
 
 class _BridgeSignals(QObject):
@@ -163,9 +163,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{__app_name__} v{__version__}")
         self.resize(1340, 840)
         self.setMinimumSize(1020, 680)
-        self.setStyleSheet(DARK_STYLESHEET)
 
         self._build_ui()
+        self._apply_theme(self.settings.theme)
         self._seed_sample_if_empty()
         self.reload_catalog()
         self._apply_backend_mode_ui()
@@ -232,10 +232,10 @@ class MainWindow(QMainWindow):
         # Brand header
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
-        logo = QLabel()
-        logo.setPixmap(svg_pixmap("brand", size=28))
-        logo.setFixedSize(28, 28)
-        brand_row.addWidget(logo)
+        self.brand_logo = QLabel()
+        self.brand_logo.setPixmap(svg_pixmap("brand", color=get_theme_palette(self.settings.theme)["accent"], size=28))
+        self.brand_logo.setFixedSize(28, 28)
+        brand_row.addWidget(self.brand_logo)
         brand_col = QVBoxLayout()
         brand_col.setSpacing(0)
         brand_title = QLabel(__app_name__)
@@ -375,6 +375,12 @@ class MainWindow(QMainWindow):
         self.statusBar().setVisible(False)
         self.navigate_to(0)
 
+    def _apply_theme(self, theme_key: str) -> None:
+        self.setStyleSheet(build_stylesheet(theme_key))
+        pal = get_theme_palette(theme_key)
+        if hasattr(self, "brand_logo"):
+            self.brand_logo.setPixmap(svg_pixmap("brand", color=pal["accent"], size=28))
+
     def navigate_to(self, index: int) -> None:
         if 0 <= index < self.pages.count():
             self.pages.setCurrentIndex(index)
@@ -474,6 +480,7 @@ class MainWindow(QMainWindow):
         self.catalog_view = QTableView()
         self.catalog_view.setModel(self.catalog_proxy)
         self.catalog_view.setSortingEnabled(True)
+        self.catalog_view.setIconSize(QSize(18, 18))
         self._style_table(self.catalog_view, row_height=36)
         self.catalog_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.catalog_view.customContextMenuRequested.connect(self._show_catalog_context_menu)
@@ -688,9 +695,16 @@ class MainWindow(QMainWindow):
 
         self.btn_open_lib = QPushButton("Open Folder")
         self.btn_open_lib.setObjectName("ghostButton")
-        self.btn_open_lib.setIcon(svg_icon("folder", "#94a3b8", "#ffffff", 14))
+        self.btn_open_lib.setIcon(svg_icon("folder", "#908caa", "#faf8ff", 14))
         self.btn_open_lib.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.staging_dir))))
         hdr_row.addWidget(self.btn_open_lib)
+
+        self.btn_delete_lib = QPushButton("Delete")
+        self.btn_delete_lib.setObjectName("dangerButton")
+        self.btn_delete_lib.setIcon(svg_icon("trash", "#ffd6e0", "#ffffff", 14))
+        self.btn_delete_lib.setToolTip("Delete selected game bundle(s) from My Library")
+        self.btn_delete_lib.clicked.connect(self._delete_selected_library_bundles)
+        hdr_row.addWidget(self.btn_delete_lib)
         layout.addLayout(hdr_row)
 
         # Search input
@@ -704,6 +718,8 @@ class MainWindow(QMainWindow):
         self.staged_table = QTableWidget(0, 7)
         self.staged_table.setHorizontalHeaderLabels(["Game", "Title ID", "Region", "PKGs", "Updates", "RAPs", "Size"])
         self._style_table(self.staged_table, row_height=36)
+        self.staged_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.staged_table.customContextMenuRequested.connect(self._show_library_context_menu)
         self.staged_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col, w in ((1, 105), (2, 70), (3, 62), (4, 105), (5, 62), (6, 95)):
             self.staged_table.setColumnWidth(col, w)
@@ -984,6 +1000,8 @@ class MainWindow(QMainWindow):
         self.smb_local_table = QTableWidget(0, 5)
         self.smb_local_table.setHorizontalHeaderLabels(["Game", "Title ID", "PKGs", "RAPs", "Size"])
         self._style_table(self.smb_local_table, row_height=34)
+        self.smb_local_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.smb_local_table.customContextMenuRequested.connect(self._show_smb_local_context_menu)
         self.smb_local_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col, w in ((1, 112), (2, 52), (3, 52), (4, 100)):
             self.smb_local_table.setColumnWidth(col, w)
@@ -993,19 +1011,25 @@ class MainWindow(QMainWindow):
         lc_foot_w.setFixedHeight(36)
         lc_actions = QHBoxLayout(lc_foot_w)
         lc_actions.setContentsMargins(0, 0, 0, 0)
-        lc_actions.setSpacing(8)
-        self.archive_move_cb = QCheckBox("Move (delete local)")
+        lc_actions.setSpacing(6)
+        self.archive_move_cb = QCheckBox("Move")
+        self.archive_move_cb.setToolTip("Delete local bundle after successful SMB upload")
         self.archive_move_cb.setChecked(self.settings.archive_move_files)
         lc_actions.addWidget(self.archive_move_cb)
+
+        self.btn_smb_del_local = QPushButton("Delete")
+        self.btn_smb_del_local.setObjectName("dangerButton")
+        self.btn_smb_del_local.setIcon(svg_icon("trash", "#ffd6e0", "#ffffff", 13))
+        self.btn_smb_del_local.clicked.connect(self._delete_selected_smb_local_bundles)
+        lc_actions.addWidget(self.btn_smb_del_local)
         lc_actions.addStretch()
 
         self.btn_archive_all = QPushButton("Upload All")
         self.btn_archive_all.clicked.connect(lambda: self._start_archive_transfer(selected_only=False))
         lc_actions.addWidget(self.btn_archive_all)
 
-        self.btn_archive_sel = QPushButton("Upload Selected → SMB")
+        self.btn_archive_sel = QPushButton("Upload →")
         self.btn_archive_sel.setObjectName("primaryButton")
-        self.btn_archive_sel.setIcon(svg_icon("upload", "#ffffff", "#ffffff", 14))
         self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
         lc_actions.addWidget(self.btn_archive_sel)
         lc_layout.addWidget(lc_foot_w)
@@ -1032,7 +1056,7 @@ class MainWindow(QMainWindow):
         rc_hdr.addStretch()
         btn_ref_smb = QPushButton("Refresh")
         btn_ref_smb.setObjectName("ghostButton")
-        btn_ref_smb.setIcon(svg_icon("refresh", "#94a3b8", "#ffffff", 13))
+        btn_ref_smb.setIcon(svg_icon("refresh", "#908caa", "#faf8ff", 13))
         btn_ref_smb.clicked.connect(self.refresh_archive_index)
         rc_hdr.addWidget(btn_ref_smb)
         rc_layout.addWidget(rc_hdr_w)
@@ -1046,6 +1070,8 @@ class MainWindow(QMainWindow):
         self.archive_table = QTableWidget(0, 5)
         self.archive_table.setHorizontalHeaderLabels(["Game", "Title ID", "Updates", "RAPs", "Size"])
         self._style_table(self.archive_table, row_height=34)
+        self.archive_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.archive_table.customContextMenuRequested.connect(self._show_smb_archive_context_menu)
         self.archive_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col, w in ((1, 112), (2, 78), (3, 52), (4, 100)):
             self.archive_table.setColumnWidth(col, w)
@@ -1053,19 +1079,31 @@ class MainWindow(QMainWindow):
 
         rc_foot_w = QWidget()
         rc_foot_w.setFixedHeight(36)
-        rc_prog_row = QHBoxLayout(rc_foot_w)
-        rc_prog_row.setContentsMargins(0, 0, 0, 0)
-        rc_prog_row.setSpacing(8)
-        prog_lbl = QLabel("Transfer:")
-        prog_lbl.setObjectName("mutedLabel")
-        rc_prog_row.addWidget(prog_lbl)
-        self.smb_progress = QProgressBar()
-        rc_prog_row.addWidget(self.smb_progress, stretch=1)
+        rc_actions = QHBoxLayout(rc_foot_w)
+        rc_actions.setContentsMargins(0, 0, 0, 0)
+        rc_actions.setSpacing(6)
+
+        self.btn_smb_restore = QPushButton("← Restore to Library")
+        self.btn_smb_restore.setObjectName("primaryButton")
+        self.btn_smb_restore.setToolTip("Download selected archived game(s) from SMB back into your Local Library")
+        self.btn_smb_restore.clicked.connect(self._start_smb_restore_transfer)
+        rc_actions.addWidget(self.btn_smb_restore)
+        rc_actions.addStretch()
+
+        self.btn_smb_delete = QPushButton("Delete")
+        self.btn_smb_delete.setObjectName("dangerButton")
+        self.btn_smb_delete.setIcon(svg_icon("trash", "#ffd6e0", "#ffffff", 13))
+        self.btn_smb_delete.setToolTip("Permanently delete selected game bundle(s) from the SMB share")
+        self.btn_smb_delete.clicked.connect(self._delete_selected_smb_archive_bundles)
+        rc_actions.addWidget(self.btn_smb_delete)
         rc_layout.addWidget(rc_foot_w)
         dual.addWidget(remote_card)
 
         dual.setSizes([540, 540])
         layout.addWidget(dual, stretch=1)
+
+        self.smb_progress = QProgressBar()
+        layout.addWidget(self.smb_progress)
 
         self.transfer_log = QPlainTextEdit()
         self.transfer_log.setReadOnly(True)
@@ -1123,7 +1161,18 @@ class MainWindow(QMainWindow):
             return card, f
 
         # Card 1: Backend & Remote Server
-        card1, f1 = _make_card("Backend & Remote Server")
+        card1, f1 = _make_card("Appearance & Backend")
+        self.set_theme_combo = QComboBox()
+        for key, pal in THEMES.items():
+            self.set_theme_combo.addItem(pal["label"], key)
+        t_idx = self.set_theme_combo.findData(self.settings.theme)
+        if t_idx >= 0:
+            self.set_theme_combo.setCurrentIndex(t_idx)
+        self.set_theme_combo.currentIndexChanged.connect(
+            lambda: self._apply_theme(self.set_theme_combo.currentData() or "rose_pine")
+        )
+        f1.addRow(_row_lbl("Color Theme:"), self.set_theme_combo)
+
         self.set_backend_mode = QComboBox()
         self.set_backend_mode.addItem("Local (Download & Serve from This PC)", "local")
         self.set_backend_mode.addItem("Remote Server (pkgi-pc-server CLI Backend)", "remote")
@@ -1602,6 +1651,10 @@ class MainWindow(QMainWindow):
             self.lan_url_display.setText(mirror)
             self.lan_config_line.setText(f"url {mirror}")
             self.smb_remote_notice.setVisible(True)
+            self.nav_smb.setEnabled(False)
+            self.nav_smb.setToolTip("Disabled in Remote Mode — your Remote Server's My Library is your archive")
+            if self.pages.currentIndex() == 4:
+                self.navigate_to(3)
         else:
             self.sidebar_mode_pill.setText("Local")
             self.sidebar_mode_pill.setObjectName("modePillLocal")
@@ -1620,6 +1673,8 @@ class MainWindow(QMainWindow):
                 self.lan_url_display.setText("")
                 self.lan_config_line.setText("")
             self.smb_remote_notice.setVisible(False)
+            self.nav_smb.setEnabled(True)
+            self.nav_smb.setToolTip("")
 
         # Re-polish dynamic objectName pills so QSS updates immediately
         for lbl in (self.sidebar_mode_pill, self.lib_mode_pill):
@@ -2238,13 +2293,265 @@ class MainWindow(QMainWindow):
     def _on_archive_done(self, count: int, logs: list[str]) -> None:
         self.btn_archive_sel.setEnabled(True)
         self.btn_archive_all.setEnabled(True)
+        self.btn_smb_restore.setEnabled(True)
+        self.btn_smb_delete.setEnabled(True)
         self.smb_progress.setValue(100)
         for ln in logs:
             self.transfer_log.appendPlainText(ln)
         self.refresh_staged_files()
         self._refresh_smb_local_bundles()
         self.refresh_archive_index()
-        self._set_status(f"SMB archive transfer complete: {count} bundle(s) synced & index.json updated.")
+        self._set_status(f"SMB operation complete: {count} bundle(s) processed.")
+
+    def _lookup_updates_for_bundle(self, rec: BundleRecord) -> None:
+        if not rec.title_id:
+            QMessageBox.information(self, "No Title ID", f"'{rec.game_name}' has no Title ID recorded.")
+            return
+        self.navigate_to(1)  # Updates & FW (PySN)
+        self.pysn_tid_input.setText(rec.title_id)
+        console = rec.console or "PS3"
+        idx = self.pysn_console_combo.findText(console)
+        if idx >= 0:
+            self.pysn_console_combo.setCurrentIndex(idx)
+        self._lookup_and_merge_title_id(rec.title_id, console)
+
+    def _show_library_context_menu(self, pos) -> None:
+        bundles = self._selected_staged_bundles()
+        if not bundles:
+            return
+        menu = QMenu(self)
+        first = bundles[0]
+        if first.title_id:
+            act_upd = QAction(f"Check Official Updates (PySN) — {first.title_id}", self)
+            act_upd.triggered.connect(lambda: self._lookup_updates_for_bundle(first))
+            menu.addAction(act_upd)
+
+        act_ftp = QAction(f"Push {len(bundles)} game(s) → PS3 FTP", self)
+        act_ftp.triggered.connect(self._push_library_to_ps3_ftp)
+        menu.addAction(act_ftp)
+
+        if not self._is_remote_mode() and first.bundle_dir.exists():
+            act_open = QAction("Open Bundle Folder", self)
+            act_open.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(first.bundle_dir))))
+            menu.addAction(act_open)
+
+        if first.title_id:
+            act_copy = QAction(f"Copy Title ID ({first.title_id})", self)
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(first.title_id))
+            menu.addAction(act_copy)
+
+        menu.addSeparator()
+        act_del = QAction(f"Delete {len(bundles)} game(s)...", self)
+        act_del.triggered.connect(self._delete_selected_library_bundles)
+        menu.addAction(act_del)
+        menu.exec(self.staged_table.viewport().mapToGlobal(pos))
+
+    def _show_smb_local_context_menu(self, pos) -> None:
+        bundles = self._selected_smb_local_bundles()
+        if not bundles:
+            return
+        menu = QMenu(self)
+        first = bundles[0]
+        act_up = QAction(f"Upload {len(bundles)} game(s) → SMB Archive", self)
+        act_up.triggered.connect(lambda: self._start_archive_transfer(selected_only=True))
+        menu.addAction(act_up)
+
+        if first.title_id:
+            act_upd = QAction(f"Check Official Updates (PySN) — {first.title_id}", self)
+            act_upd.triggered.connect(lambda: self._lookup_updates_for_bundle(first))
+            menu.addAction(act_upd)
+
+        if first.bundle_dir.exists():
+            act_open = QAction("Open Bundle Folder", self)
+            act_open.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(first.bundle_dir))))
+            menu.addAction(act_open)
+
+        menu.addSeparator()
+        act_del = QAction(f"Delete {len(bundles)} local game(s)...", self)
+        act_del.triggered.connect(self._delete_selected_smb_local_bundles)
+        menu.addAction(act_del)
+        menu.exec(self.smb_local_table.viewport().mapToGlobal(pos))
+
+    def _show_smb_archive_context_menu(self, pos) -> None:
+        bundles = self._selected_archive_bundles()
+        if not bundles:
+            return
+        menu = QMenu(self)
+        first = bundles[0]
+        act_dl = QAction(f"← Restore {len(bundles)} game(s) to Local Library", self)
+        act_dl.triggered.connect(self._start_smb_restore_transfer)
+        menu.addAction(act_dl)
+
+        if first.title_id:
+            act_upd = QAction(f"Check Official Updates (PySN) — {first.title_id}", self)
+            act_upd.triggered.connect(lambda: self._lookup_updates_for_bundle(first))
+            menu.addAction(act_upd)
+            act_copy = QAction(f"Copy Title ID ({first.title_id})", self)
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(first.title_id))
+            menu.addAction(act_copy)
+
+        menu.addSeparator()
+        act_del = QAction(f"Delete {len(bundles)} game(s) from SMB Archive...", self)
+        act_del.triggered.connect(self._delete_selected_smb_archive_bundles)
+        menu.addAction(act_del)
+        menu.exec(self.archive_table.viewport().mapToGlobal(pos))
+
+    def _delete_local_bundles(self, bundles: list[BundleRecord]) -> None:
+        names = "\n".join(f"• {b.game_name} ({b.folder_name})" for b in bundles[:10])
+        if len(bundles) > 10:
+            names += f"\n... and {len(bundles) - 10} more"
+        reply = QMessageBox.question(
+            self,
+            "Delete Local Game(s)",
+            f"Permanently delete {len(bundles)} local game bundle(s) from disk?\n\n{names}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        deleted = 0
+        for rec in bundles:
+            if rec.bundle_dir.exists():
+                shutil.rmtree(rec.bundle_dir, ignore_errors=False)
+                deleted += 1
+        rebuild_index(self.staging_dir)
+        self.refresh_staged_files()
+        self._refresh_smb_local_bundles()
+        self._set_status(f"Deleted {deleted} local game bundle(s).")
+
+    def _delete_selected_library_bundles(self) -> None:
+        bundles = self._selected_staged_bundles()
+        if not bundles:
+            QMessageBox.information(self, "No Games Selected", "Select one or more games in My Library to delete.")
+            return
+        if not self._is_remote_mode():
+            self._delete_local_bundles(bundles)
+            return
+
+        names = "\n".join(f"• {b.game_name} ({b.folder_name})" for b in bundles[:10])
+        if len(bundles) > 10:
+            names += f"\n... and {len(bundles) - 10} more"
+        reply = QMessageBox.question(
+            self,
+            "Delete Remote Game(s)",
+            f"Permanently delete {len(bundles)} game bundle(s) from the Remote Server?\n\n{names}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        client = self._remote_client()
+        folders = [b.folder_name for b in bundles]
+        self._set_status(f"Deleting {len(folders)} remote bundle(s)...")
+
+        def _worker():
+            try:
+                deleted, updated, mirror_url = client.delete_bundles(folders)
+                self.signals.remote_library_done.emit(
+                    updated,
+                    mirror_url,
+                    f"Deleted {len(deleted)} remote game bundle(s).",
+                )
+            except Exception as exc:
+                self.signals.remote_action_done.emit(f"Remote delete failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _delete_selected_smb_local_bundles(self) -> None:
+        bundles = self._selected_smb_local_bundles()
+        if not bundles:
+            QMessageBox.information(self, "No Local Games Selected", "Select one or more local games on the left to delete.")
+            return
+        self._delete_local_bundles(bundles)
+
+    def _start_smb_restore_transfer(self) -> None:
+        bundles = self._selected_archive_bundles()
+        if not bundles:
+            QMessageBox.information(
+                self,
+                "No Archived Games Selected",
+                "Select one or more games from the SMB Archive (right table) to restore to your Local Library.",
+            )
+            return
+        target = self._current_smb_target(persist=True)
+        if not target.is_configured:
+            QMessageBox.information(self, "SMB Target Not Configured", "Enter your SMB Host, Share, and credentials first.")
+            return
+
+        self.btn_archive_sel.setEnabled(False)
+        self.btn_archive_all.setEnabled(False)
+        self.btn_smb_restore.setEnabled(False)
+        self.btn_smb_delete.setEnabled(False)
+        self.smb_progress.setValue(0)
+        self.transfer_log.appendPlainText(f"Restoring {len(bundles)} bundle(s) from SMB -> {self.staging_dir} ...")
+
+        def _worker():
+            restored = 0
+            logs: list[str] = []
+            client = SmbArchiveClient(target)
+            for rec in bundles:
+                try:
+                    dest = client.download_bundle(
+                        rec.folder_name,
+                        self.staging_dir,
+                        progress_cb=lambda msg, cur, tot: self.signals.archive_progress.emit(msg, cur, tot),
+                    )
+                    restored += 1
+                    logs.append(f"Restored '{rec.game_name}' -> {dest}")
+                except Exception as exc:
+                    logs.append(f"Failed to restore '{rec.game_name}': {exc}")
+            self.signals.archive_done.emit(restored, logs)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _delete_selected_smb_archive_bundles(self) -> None:
+        bundles = self._selected_archive_bundles()
+        if not bundles:
+            QMessageBox.information(
+                self,
+                "No Archived Games Selected",
+                "Select one or more games from the SMB Archive (right table) to delete.",
+            )
+            return
+        target = self._current_smb_target(persist=True)
+        if not target.is_configured:
+            QMessageBox.information(self, "SMB Target Not Configured", "Enter your SMB Host, Share, and credentials first.")
+            return
+
+        names = "\n".join(f"• {b.game_name} ({b.folder_name})" for b in bundles[:10])
+        if len(bundles) > 10:
+            names += f"\n... and {len(bundles) - 10} more"
+        reply = QMessageBox.question(
+            self,
+            "Delete from SMB Archive",
+            f"Permanently delete {len(bundles)} game bundle(s) from {target.display_uri}?\n\n{names}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.btn_archive_sel.setEnabled(False)
+        self.btn_archive_all.setEnabled(False)
+        self.btn_smb_restore.setEnabled(False)
+        self.btn_smb_delete.setEnabled(False)
+        self.transfer_log.appendPlainText(f"Deleting {len(bundles)} bundle(s) from {target.display_uri} ...")
+
+        def _worker():
+            deleted = 0
+            logs: list[str] = []
+            client = SmbArchiveClient(target)
+            for rec in bundles:
+                try:
+                    client.delete_bundle(rec.folder_name)
+                    deleted += 1
+                    logs.append(f"Deleted '{rec.game_name}' from SMB archive")
+                except Exception as exc:
+                    logs.append(f"Failed to delete '{rec.game_name}': {exc}")
+            self.signals.archive_done.emit(deleted, logs)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _toggle_lan_server(self) -> None:
         if self.lan_server.is_running:
@@ -2484,6 +2791,8 @@ class MainWindow(QMainWindow):
             self.set_rpcs3_yml.setText(chosen)
 
     def _save_settings(self) -> None:
+        self.settings.theme = self.set_theme_combo.currentData() or "rose_pine"
+        self._apply_theme(self.settings.theme)
         self.settings.backend_mode = self.set_backend_mode.currentData() or "local"
         self.settings.remote_server_url = self.set_remote_url.text().strip().rstrip("/")
         self.settings.remote_api_token = self.set_remote_token.text().strip()

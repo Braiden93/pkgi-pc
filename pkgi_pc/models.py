@@ -281,6 +281,7 @@ class AppSettings:
     webman_notify: bool = True
     lan_server_port: int = 8088
     rpcs3_games_yml: str = ""
+    theme: str = "rose_pine"
 
     @classmethod
     def default_config_path(cls) -> Path:

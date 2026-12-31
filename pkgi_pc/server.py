@@ -481,6 +481,34 @@ def _make_handler(state: RemoteBackendState):
                 )
                 return
 
+            if path == "/api/library/delete":
+                import shutil as _shutil
+
+                folders = list(body.get("folders", []))
+                lib_root = state.library_dir.resolve()
+                deleted: list[str] = []
+                for folder in folders:
+                    clean = str(folder).strip("/\\")
+                    if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
+                        continue
+                    target = (state.library_dir / clean).resolve()
+                    if target.parent == lib_root and target.is_dir():
+                        _shutil.rmtree(target, ignore_errors=False)
+                        deleted.append(clean)
+                bundles = rebuild_index(state.library_dir)
+                generate_lan_pkgi_manifest(state.library_dir, base, url_prefix="files")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "deleted": deleted,
+                        "mirror_url": f"{base}/pkgi.txt",
+                        "bundle_count": len(bundles),
+                        "bundles": [b.to_index_entry() for b in bundles],
+                    },
+                )
+                return
+
             if path == "/api/ps3/push":
                 ok, msg = state.start_ps3_ftp_push(
                     host=str(body.get("host", "")).strip(),

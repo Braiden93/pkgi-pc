@@ -146,6 +146,11 @@ def test_remote_cli_server_download_library_and_lan_pkgi_mirror(tmp_path: Path):
             assert not st.get("running")
             assert st.get("uploaded") == 2  # 1 PKG + 1 RAP
             assert {k for k, _ in pushed_records} == {"PKG", "RAP"}
+
+        # Verify remote library delete API (/api/library/delete)
+        deleted, remaining, _ = client.delete_bundles([bundles[0].folder_name])
+        assert deleted == [bundles[0].folder_name]
+        assert remaining == []
     finally:
         server.stop()
         upstream.shutdown()

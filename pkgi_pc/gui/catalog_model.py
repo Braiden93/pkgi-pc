@@ -5,9 +5,24 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QIcon
 
 from ..models import CatalogItem, ContentType, Region, format_bytes
+from .icons import svg_pixmap
+
+
+_CATEGORY_ICON_SPEC: dict[ContentType, tuple[str, str]] = {
+    ContentType.GAME: ("cat_game", "#c4a7e7"),
+    ContentType.DLC: ("cat_dlc", "#f6c177"),
+    ContentType.THEME: ("cat_theme", "#eb6f92"),
+    ContentType.AVATAR: ("cat_avatar", "#9ccfd8"),
+    ContentType.DEMO: ("cat_demo", "#a6e3a1"),
+    ContentType.UPDATE: ("cat_update", "#38bdf8"),
+    ContentType.EMULATOR: ("cat_disc", "#818cf8"),
+    ContentType.APP: ("cat_app", "#f59e0b"),
+    ContentType.TOOL: ("cat_app", "#34d399"),
+    ContentType.FIRMWARE: ("cat_firmware", "#fb7185"),
+}
 
 
 class CatalogTableModel(QAbstractTableModel):
@@ -27,6 +42,21 @@ class CatalogTableModel(QAbstractTableModel):
         super().__init__(parent)
         self._items: list[CatalogItem] = []
         self._keys: set[str] = set()
+        self._icon_cache: dict[ContentType, QIcon] = {}
+        self._rap_icon: Optional[QIcon] = None
+
+    def _category_icon(self, ctype: ContentType) -> QIcon:
+        icon = self._icon_cache.get(ctype)
+        if icon is None:
+            svg_name, color = _CATEGORY_ICON_SPEC.get(ctype, ("cat_game", "#c4a7e7"))
+            icon = QIcon(svg_pixmap(svg_name, color=color, size=18))
+            self._icon_cache[ctype] = icon
+        return icon
+
+    def _get_rap_icon(self) -> QIcon:
+        if self._rap_icon is None:
+            self._rap_icon = QIcon(svg_pixmap("rap_key", color="#a6e3a1", size=14))
+        return self._rap_icon
 
     def set_items(self, items: list[CatalogItem]) -> None:
         self.beginResetModel()
@@ -114,6 +144,12 @@ class CatalogTableModel(QAbstractTableModel):
                 return 1 if item.has_rap else 0
             if col == self.COL_SOURCE:
                 return item.source
+
+        if role == Qt.ItemDataRole.DecorationRole:
+            if col == self.COL_NAME:
+                return self._category_icon(item.content_type)
+            if col == self.COL_RAP and item.has_rap:
+                return self._get_rap_icon()
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if col == self.COL_RAP and item.has_rap:

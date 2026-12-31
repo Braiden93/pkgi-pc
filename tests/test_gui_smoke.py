@@ -28,6 +28,22 @@ def test_gui_launches_and_filters(tmp_path: Path):
     # Sample data should auto-seed when db dir is empty
     assert win.catalog_model.total_count() >= 3
 
+    # Verify PS3 PKGi-style category icons render via DecorationRole
+    from PySide6.QtCore import Qt
+
+    icon = win.catalog_model.data(win.catalog_model.index(0, 0), Qt.ItemDataRole.DecorationRole)
+    assert icon is not None and not icon.isNull()
+
+    # Verify SMB Archive nav is enabled in Local mode and disabled in Remote mode
+    assert win.nav_smb.isEnabled()
+    win.settings.backend_mode = "remote"
+    win.settings.remote_server_url = "http://127.0.0.1:9999"
+    win._apply_backend_mode_ui()
+    assert not win.nav_smb.isEnabled()
+    win.settings.backend_mode = "local"
+    win._apply_backend_mode_ui()
+    assert win.nav_smb.isEnabled()
+
     # Test search filtering
     win.search_input.setText("Apollo")
     assert win.catalog_proxy.rowCount() == 1

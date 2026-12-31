@@ -119,6 +119,14 @@ class RemoteBackendClient:
         data = self._post("/api/library/rebuild", timeout=30)
         return self._parse_bundles(data.get("bundles", [])), str(data.get("mirror_url", ""))
 
+    def delete_bundles(self, folders: list[str]) -> tuple[list[str], list[BundleRecord], str]:
+        data = self._post("/api/library/delete", payload={"folders": folders}, timeout=30)
+        return (
+            list(data.get("deleted", [])),
+            self._parse_bundles(data.get("bundles", [])),
+            str(data.get("mirror_url", "")),
+        )
+
     def start_ps3_push(
         self,
         host: str,

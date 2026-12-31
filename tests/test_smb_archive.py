@@ -38,6 +38,12 @@ class _FakeSmbBackend:
     def scandir(self, path: str):
         return os.scandir(self._to_local(path))
 
+    def remove(self, path: str):
+        self._to_local(path).unlink()
+
+    def rmdir(self, path: str):
+        self._to_local(path).rmdir()
+
 
 def test_parse_smb_uri():
     assert parse_smb_uri("smb://192.168.1.2/drive4/ps3/PKGi") == ("192.168.1.2", 445, "drive4", "ps3/PKGi")
@@ -114,3 +120,15 @@ def test_direct_smb_upload_merge_index_and_stream(tmp_path: Path):
     with pkg_streams[0].open_stream() as fh:
         data = fh.read()
     assert len(data) in (512, 1024)
+
+    # 5. Verify restoring (downloading) a bundle back from SMB into a local Library folder
+    restore_root = tmp_path / "restored_library"
+    restored_dir = client.download_bundle(records[0].folder_name, restore_root)
+    assert restored_dir.is_dir()
+    assert (restored_dir / "metadata.json").exists()
+    assert any(restored_dir.rglob("*.pkg"))
+    assert any(restored_dir.rglob("*.rap"))
+
+    # 6. Verify deleting a bundle from SMB archive updates index.json
+    assert client.delete_bundle(records[0].folder_name) is True
+    assert client.load_index() == []

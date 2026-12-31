@@ -396,6 +396,83 @@ class SmbArchiveClient:
         self.rebuild_index()
         return f"{self.target.display_uri}/{dest_folder}"
 
+    def download_bundle(
+        self,
+        folder_name: str,
+        dest_library_root: Path,
+        progress_cb: Optional[Callable[[str, int, int], None]] = None,
+    ) -> Path:
+        """Download an archived game bundle from SMB back into a local Library folder."""
+        self.connect()
+        clean = folder_name.strip("/\\")
+        if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
+            raise ValueError(f"Invalid SMB bundle folder name: {folder_name!r}")
+
+        bundle_unc = self._unc(clean)
+        remote_files = self._walk_remote_files(bundle_unc)
+        if not remote_files:
+            raise FileNotFoundError(f"No files found in SMB bundle '{clean}'.")
+
+        dest_dir = Path(dest_library_root) / clean
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        total_bytes = sum(sz for _, _, sz in remote_files)
+        copied_bytes = 0
+
+        for unc_path, rel_posix, _ in remote_files:
+            rel_parts = [p for p in rel_posix.split("/") if p and p not in (".", "..")]
+            if not rel_parts:
+                continue
+            local_file = dest_dir.joinpath(*rel_parts)
+            local_file.parent.mkdir(parents=True, exist_ok=True)
+            if progress_cb:
+                progress_cb(f"SMB downloading {clean}/{rel_posix}...", copied_bytes, total_bytes)
+
+            with self._smb.open_file(unc_path, mode="rb") as remote_fh, local_file.open("wb") as local_fh:
+                while True:
+                    chunk = remote_fh.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    local_fh.write(chunk)
+                    copied_bytes += len(chunk)
+                    if progress_cb:
+                        progress_cb(f"SMB downloading {clean}/{rel_posix}...", copied_bytes, total_bytes)
+
+        rebuild_local_index(Path(dest_library_root))
+        return dest_dir
+
+    def _rmtree_remote(self, dir_unc: str) -> None:
+        """Recursively delete a directory tree on the SMB share."""
+        try:
+            entries = list(self._smb.scandir(dir_unc))
+        except Exception:
+            return
+        for entry in entries:
+            if entry.name in (".", ".."):
+                continue
+            child_unc = f"{dir_unc}\\{entry.name}"
+            if entry.is_dir():
+                self._rmtree_remote(child_unc)
+            else:
+                try:
+                    self._smb.remove(child_unc)
+                except Exception:
+                    pass
+        try:
+            self._smb.rmdir(dir_unc)
+        except Exception:
+            pass
+
+    def delete_bundle(self, folder_name: str) -> bool:
+        """Delete a game bundle folder from the SMB Archive share and rebuild index.json."""
+        self.connect()
+        clean = folder_name.strip("/\\")
+        if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
+            raise ValueError(f"Invalid SMB bundle folder name: {folder_name!r}")
+        bundle_unc = self._unc(clean)
+        self._rmtree_remote(bundle_unc)
+        self.rebuild_index()
+        return True
+
     def scan_remote_bundle_files(self, folder_name: str) -> list[StagedFile]:
         """List .pkg, .rap, and .pup files in a remote SMB bundle with direct SMB read streams."""
         self.connect()
