@@ -118,3 +118,38 @@ class RemoteBackendClient:
     def rebuild_library(self) -> tuple[list[BundleRecord], str]:
         data = self._post("/api/library/rebuild", timeout=30)
         return self._parse_bundles(data.get("bundles", [])), str(data.get("mirror_url", ""))
+
+    def start_ps3_push(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        folders: list[str],
+        packages_dir: str = "/dev_hdd0/packages",
+        exdata_dir: str = "/dev_hdd0/exdata",
+        webman_notify: bool = True,
+    ) -> tuple[bool, str]:
+        resp = requests.post(
+            f"{self.base_url}/api/ps3/push",
+            headers=self._headers(),
+            json={
+                "host": host,
+                "port": port,
+                "user": user,
+                "password": password,
+                "folders": folders,
+                "packages_dir": packages_dir,
+                "exdata_dir": exdata_dir,
+                "webman_notify": webman_notify,
+            },
+            timeout=12,
+        )
+        data = resp.json()
+        return bool(data.get("ok")), str(data.get("message", ""))
+
+    def get_ps3_push_status(self) -> dict:
+        return self._get("/api/ps3/push/status", timeout=6)
+
+    def cancel_ps3_push(self) -> None:
+        self._post("/api/ps3/push/cancel", timeout=6)

@@ -41,6 +41,7 @@ from .. import __app_name__, __version__
 from ..archive import (
     BundleRecord,
     rebuild_index,
+    scan_bundle_files,
     scan_bundles,
 )
 from ..aria2_engine import find_fdm
@@ -94,6 +95,9 @@ class _BridgeSignals(QObject):
     remote_library_done = Signal(list, str, str)
     remote_action_done = Signal(str)
     ps3_config_done = Signal(bool, str)
+    ps3_ftp_progress = Signal(str, int, int, float)
+    ps3_ftp_done = Signal(int, list)
+    remote_ftp_status = Signal(dict)
 
 
 class MainWindow(QMainWindow):
@@ -114,6 +118,9 @@ class MainWindow(QMainWindow):
         self._filtered_archive_bundles: list[BundleRecord] = []
         self._pysn_items: list[CatalogItem] = []
         self._remote_poll_busy = False
+        self._remote_ftp_poll_busy = False
+        self._remote_ftp_was_running = False
+        self._local_ftp_cancel = threading.Event()
         self._remote_completed_ids: set[str] = set()
         self._remote_mirror_url: str = ""
 
@@ -131,6 +138,9 @@ class MainWindow(QMainWindow):
         self.signals.remote_library_done.connect(self._on_remote_library_done)
         self.signals.remote_action_done.connect(self._on_remote_action_done)
         self.signals.ps3_config_done.connect(self._on_ps3_config_done)
+        self.signals.ps3_ftp_progress.connect(self._on_ps3_ftp_progress)
+        self.signals.ps3_ftp_done.connect(self._on_ps3_ftp_done)
+        self.signals.remote_ftp_status.connect(self._on_remote_ftp_status)
 
         self.downloader = DownloadManager(
             staging_dir=self.staging_dir,
@@ -545,9 +555,9 @@ class MainWindow(QMainWindow):
         url_form.addRow("PS3 PKGi config.txt:", cfg_row)
         lan_layout.addLayout(url_form)
 
-        # 1-click PS3 FTP config.txt swap / restore
+        # 1-click PS3 FTP: fast direct PKG+RAP push AND PKGi config.txt mirror swap/restore
         ps3_swap_row = QHBoxLayout()
-        ps3_swap_row.addWidget(QLabel("PS3 FTP Auto-Config:"))
+        ps3_swap_row.addWidget(QLabel("PS3 FTP:"))
         self.ps3_ip_input = QLineEdit(self.settings.ps3_ftp_host)
         self.ps3_ip_input.setPlaceholderText("PS3 IP (e.g. 192.168.1.50)")
         ps3_swap_row.addWidget(self.ps3_ip_input, stretch=2)
@@ -559,27 +569,47 @@ class MainWindow(QMainWindow):
 
         self.ps3_user_input = QLineEdit(self.settings.ps3_ftp_user)
         self.ps3_user_input.setPlaceholderText("anonymous")
-        self.ps3_user_input.setMaximumWidth(100)
+        self.ps3_user_input.setMaximumWidth(95)
         ps3_swap_row.addWidget(self.ps3_user_input)
 
         self.ps3_pass_input = QLineEdit(self.settings.ps3_ftp_password)
         self.ps3_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.ps3_pass_input.setPlaceholderText("pass")
-        self.ps3_pass_input.setMaximumWidth(90)
+        self.ps3_pass_input.setMaximumWidth(80)
         ps3_swap_row.addWidget(self.ps3_pass_input)
 
-        self.btn_ps3_apply_mirror = QPushButton("Switch PS3 -> This Mirror")
-        self.btn_ps3_apply_mirror.setObjectName("primaryButton")
+        self.btn_ps3_push_ftp = QPushButton("Push Selected -> PS3 FTP")
+        self.btn_ps3_push_ftp.setObjectName("primaryButton")
+        self.btn_ps3_push_ftp.setToolTip("Transfer selected game PKG(s) -> /dev_hdd0/packages and RAP(s) -> /dev_hdd0/exdata (runs directly from server in Remote Mode)")
+        self.btn_ps3_push_ftp.clicked.connect(self._push_library_to_ps3_ftp)
+        ps3_swap_row.addWidget(self.btn_ps3_push_ftp)
+
+        self.btn_ps3_stop_ftp = QPushButton("Stop")
+        self.btn_ps3_stop_ftp.setObjectName("dangerButton")
+        self.btn_ps3_stop_ftp.setEnabled(False)
+        self.btn_ps3_stop_ftp.clicked.connect(self._cancel_ps3_ftp)
+        ps3_swap_row.addWidget(self.btn_ps3_stop_ftp)
+
+        self.btn_ps3_apply_mirror = QPushButton("Switch PS3 -> Mirror")
         self.btn_ps3_apply_mirror.clicked.connect(self._apply_mirror_to_ps3)
         ps3_swap_row.addWidget(self.btn_ps3_apply_mirror)
 
-        self.btn_ps3_restore_cfg = QPushButton("Restore Original")
+        self.btn_ps3_restore_cfg = QPushButton("Restore Config")
         self.btn_ps3_restore_cfg.clicked.connect(self._restore_ps3_config)
         ps3_swap_row.addWidget(self.btn_ps3_restore_cfg)
         lan_layout.addLayout(ps3_swap_row)
 
+        ftp_prog_row = QHBoxLayout()
+        self.ps3_ftp_status_label = QLabel("PS3 FTP idle (.pkg -> /dev_hdd0/packages, .rap -> /dev_hdd0/exdata)")
+        ftp_prog_row.addWidget(self.ps3_ftp_status_label, stretch=1)
+        self.ps3_ftp_progress = QProgressBar()
+        self.ps3_ftp_progress.setMaximumWidth(280)
+        self.ps3_ftp_progress.setValue(0)
+        ftp_prog_row.addWidget(self.ps3_ftp_progress)
+        lan_layout.addLayout(ftp_prog_row)
+
         splitter.addWidget(lan_box)
-        splitter.setSizes([430, 250])
+        splitter.setSizes([410, 275])
         self.tabs.addTab(tab, "My Library")
 
     # ------------------------------------------------------------------ #
@@ -1205,19 +1235,32 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Remote Server Error", msg)
 
     def _poll_remote_queue(self) -> None:
-        if not self._is_remote_mode() or self._remote_poll_busy:
+        if not self._is_remote_mode():
             return
-        self._remote_poll_busy = True
         client = self._remote_client()
+        if not self._remote_poll_busy:
+            self._remote_poll_busy = True
 
-        def _worker():
-            try:
-                tasks, stats = client.get_queue()
-                self.signals.remote_queue_done.emit(tasks, stats)
-            except Exception:
-                self._remote_poll_busy = False
+            def _worker():
+                try:
+                    tasks, stats = client.get_queue()
+                    self.signals.remote_queue_done.emit(tasks, stats)
+                except Exception:
+                    self._remote_poll_busy = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+            threading.Thread(target=_worker, daemon=True).start()
+
+        if not self._remote_ftp_poll_busy:
+            self._remote_ftp_poll_busy = True
+
+            def _ftp_worker():
+                try:
+                    st = client.get_ps3_push_status()
+                    self.signals.remote_ftp_status.emit(st)
+                except Exception:
+                    self._remote_ftp_poll_busy = False
+
+            threading.Thread(target=_ftp_worker, daemon=True).start()
 
     def _on_remote_queue_done(self, tasks: list, stats: dict) -> None:
         self._remote_poll_busy = False
@@ -1823,6 +1866,137 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "PS3 PKGi Configured", msg)
         else:
             QMessageBox.warning(self, "PS3 FTP Error", msg)
+
+    def _push_library_to_ps3_ftp(self) -> None:
+        bundles = self._selected_staged_bundles()
+        if not bundles:
+            QMessageBox.information(self, "No Games Selected", "Select one or more games in My Library to push to your PS3 via FTP.")
+            return
+        host = self.ps3_ip_input.text().strip()
+        if not host:
+            QMessageBox.information(self, "PS3 IP Missing", "Enter your PS3 IP address first.")
+            return
+        port = self.ps3_port_input.value()
+        user = self.ps3_user_input.text().strip() or "anonymous"
+        pwd = self.ps3_pass_input.text()
+        self.settings.ps3_ftp_host = host
+        self.settings.ps3_ftp_port = port
+        self.settings.ps3_ftp_user = user
+        self.settings.ps3_ftp_password = pwd
+        self.settings.save()
+
+        self.btn_ps3_push_ftp.setEnabled(False)
+        self.btn_ps3_stop_ftp.setEnabled(True)
+        self.ps3_ftp_progress.setValue(0)
+
+        if self._is_remote_mode():
+            client = self._remote_client()
+            folders = [b.folder_name for b in bundles]
+            self.ps3_ftp_status_label.setText(f"Starting server-to-PS3 FTP push ({len(folders)} game(s)) -> {host}:{port}...")
+
+            def _worker():
+                try:
+                    ok, msg = client.start_ps3_push(
+                        host=host,
+                        port=port,
+                        user=user,
+                        password=pwd,
+                        folders=folders,
+                        packages_dir=self.settings.ps3_ftp_packages_dir,
+                        exdata_dir=self.settings.ps3_ftp_exdata_dir,
+                        webman_notify=self.settings.webman_notify,
+                    )
+                    if not ok:
+                        self.signals.ps3_ftp_done.emit(0, [msg])
+                    else:
+                        self.signals.remote_action_done.emit(msg)
+                except Exception as exc:
+                    self.signals.ps3_ftp_done.emit(0, [f"Remote PS3 FTP push failed: {exc}"])
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
+        files = []
+        for rec in bundles:
+            files.extend(scan_bundle_files(rec.bundle_dir))
+        if not files:
+            self.btn_ps3_push_ftp.setEnabled(True)
+            self.btn_ps3_stop_ftp.setEnabled(False)
+            QMessageBox.information(self, "No PKG/RAP Files", "No .pkg or .rap files found in the selected game(s).")
+            return
+
+        self._local_ftp_cancel.clear()
+        self.ps3_ftp_status_label.setText(f"Pushing {len(files)} file(s) to PS3 {host}:{port}...")
+
+        def _local_worker():
+            try:
+                uploaded, logs = PS3FtpTransfer.push_files(
+                    host=host,
+                    port=port,
+                    user=user,
+                    password=pwd,
+                    files=files,
+                    packages_dir=self.settings.ps3_ftp_packages_dir,
+                    exdata_dir=self.settings.ps3_ftp_exdata_dir,
+                    progress_cb=lambda m, sent, tot, spd: self.signals.ps3_ftp_progress.emit(m, sent, tot, spd),
+                    cancel_event=self._local_ftp_cancel,
+                    webman_notify=self.settings.webman_notify,
+                )
+            except Exception as exc:
+                uploaded, logs = 0, [f"PS3 FTP error: {exc}"]
+            self.signals.ps3_ftp_done.emit(uploaded, logs)
+
+        threading.Thread(target=_local_worker, daemon=True).start()
+
+    def _cancel_ps3_ftp(self) -> None:
+        if self._is_remote_mode():
+            client = self._remote_client()
+            threading.Thread(target=lambda: client.cancel_ps3_push(), daemon=True).start()
+        else:
+            self._local_ftp_cancel.set()
+        self.ps3_ftp_status_label.setText("Cancelling PS3 FTP transfer...")
+
+    def _on_ps3_ftp_progress(self, msg: str, sent: int, tot: int, speed_bps: float) -> None:
+        pct = int((sent / tot) * 100) if tot > 0 else 0
+        self.ps3_ftp_progress.setValue(min(100, pct))
+        line = f"{msg} ({pct}% — {speed_bps / (1024 * 1024):.2f} MB/s)"
+        self.ps3_ftp_status_label.setText(line)
+        self._set_status(line)
+
+    def _on_ps3_ftp_done(self, uploaded: int, logs: list[str]) -> None:
+        self.btn_ps3_push_ftp.setEnabled(True)
+        self.btn_ps3_stop_ftp.setEnabled(False)
+        if uploaded > 0:
+            self.ps3_ftp_progress.setValue(100)
+        summary = logs[-1] if logs else f"PS3 FTP transfer complete: {uploaded} file(s)."
+        self.ps3_ftp_status_label.setText(summary)
+        self._set_status(summary)
+
+    def _on_remote_ftp_status(self, st: dict) -> None:
+        self._remote_ftp_poll_busy = False
+        if not self._is_remote_mode():
+            return
+        running = bool(st.get("running"))
+        msg = str(st.get("message", "Idle"))
+        sent = int(st.get("sent_bytes", 0))
+        tot = int(st.get("total_bytes", 0))
+        spd = float(st.get("speed_bps", 0.0))
+
+        if running:
+            self._remote_ftp_was_running = True
+            self.btn_ps3_push_ftp.setEnabled(False)
+            self.btn_ps3_stop_ftp.setEnabled(True)
+            pct = int((sent / tot) * 100) if tot > 0 else 0
+            self.ps3_ftp_progress.setValue(min(100, pct))
+            spd_str = f" — {spd / (1024 * 1024):.2f} MB/s" if spd > 0 else ""
+            self.ps3_ftp_status_label.setText(f"[Server FTP] {msg} ({pct}%{spd_str})")
+        elif self._remote_ftp_was_running:
+            self._remote_ftp_was_running = False
+            self.btn_ps3_push_ftp.setEnabled(True)
+            self.btn_ps3_stop_ftp.setEnabled(False)
+            self.ps3_ftp_progress.setValue(100 if int(st.get("uploaded", 0)) > 0 else 0)
+            self.ps3_ftp_status_label.setText(f"[Server FTP] {msg}")
+            self._set_status(msg)
 
     # ------------------------------------------------------------------ #
     # Settings Actions

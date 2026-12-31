@@ -24,11 +24,11 @@ from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 
 from . import __version__
-from .archive import load_index, rebuild_index
+from .archive import load_index, rebuild_index, scan_bundle_files
 from .downloader import DownloadManager
 from .models import CatalogItem, DownloadTask
 from .pkgi_catalog import load_all_catalogs, load_pkgi_config, refresh_online_databases
-from .transfer import generate_lan_pkgi_manifest, get_lan_ip
+from .transfer import PS3FtpTransfer, generate_lan_pkgi_manifest, get_lan_ip
 
 
 def _serialize_task(t: DownloadTask) -> dict:
@@ -75,6 +75,16 @@ class RemoteBackendState:
         self.public_host = public_host.strip()
         self._lock = threading.Lock()
         self._catalog: list[CatalogItem] = []
+        self._ftp_cancel = threading.Event()
+        self._ftp_status: dict = {
+            "running": False,
+            "message": "Idle",
+            "sent_bytes": 0,
+            "total_bytes": 0,
+            "speed_bps": 0.0,
+            "uploaded": 0,
+            "logs": [],
+        }
 
         self.downloader = DownloadManager(
             staging_dir=self.library_dir,
@@ -111,6 +121,89 @@ class RemoteBackendState:
         logs = [f"{k}: {'OK' if ok else 'ERR'} — {msg}" for k, (ok, msg) in results.items()]
         return len(items), logs
 
+    def get_ps3_ftp_status(self) -> dict:
+        with self._lock:
+            return dict(self._ftp_status)
+
+    def cancel_ps3_ftp_push(self) -> None:
+        self._ftp_cancel.set()
+
+    def start_ps3_ftp_push(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        folders: list[str],
+        packages_dir: str = "/dev_hdd0/packages",
+        exdata_dir: str = "/dev_hdd0/exdata",
+        webman_notify: bool = True,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            if self._ftp_status.get("running"):
+                return False, "A PS3 FTP transfer is already running on the server."
+
+        lib_root = self.library_dir.resolve()
+        files = []
+        for folder in folders:
+            clean = folder.strip("/")
+            if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
+                continue
+            bdir = (self.library_dir / clean).resolve()
+            if bdir.parent == lib_root and bdir.is_dir():
+                files.extend(scan_bundle_files(bdir))
+
+        if not files:
+            return False, "No PKG/RAP files found in selected library bundle(s)."
+
+        self._ftp_cancel.clear()
+        total_bytes = sum(f.size for f in files)
+        with self._lock:
+            self._ftp_status = {
+                "running": True,
+                "message": f"Connecting to PS3 FTP {host}:{port} ({len(files)} file(s))...",
+                "sent_bytes": 0,
+                "total_bytes": total_bytes,
+                "speed_bps": 0.0,
+                "uploaded": 0,
+                "logs": [],
+            }
+
+        def _on_prog(msg: str, sent: int, tot: int, spd: float) -> None:
+            with self._lock:
+                self._ftp_status["message"] = msg
+                self._ftp_status["sent_bytes"] = sent
+                self._ftp_status["total_bytes"] = tot
+                self._ftp_status["speed_bps"] = spd
+
+        def _worker() -> None:
+            try:
+                uploaded, logs = PS3FtpTransfer.push_files(
+                    host=host,
+                    port=port,
+                    user=user,
+                    password=password,
+                    files=files,
+                    packages_dir=packages_dir,
+                    exdata_dir=exdata_dir,
+                    progress_cb=_on_prog,
+                    cancel_event=self._ftp_cancel,
+                    webman_notify=webman_notify,
+                )
+                done_msg = f"PS3 FTP transfer complete: {uploaded} file(s) sent."
+            except Exception as exc:
+                uploaded, logs = 0, [f"PS3 FTP error: {exc}"]
+                done_msg = f"PS3 FTP error: {exc}"
+            with self._lock:
+                self._ftp_status["running"] = False
+                self._ftp_status["uploaded"] = uploaded
+                self._ftp_status["logs"] = logs
+                self._ftp_status["message"] = done_msg
+                self._ftp_status["speed_bps"] = 0.0
+
+        threading.Thread(target=_worker, daemon=True, name="pkgi-server-ps3-ftp").start()
+        return True, f"Started server-to-PS3 FTP push ({len(files)} file(s)) -> {host}:{port}"
+
     def shutdown(self) -> None:
         self.downloader.shutdown()
 
@@ -126,7 +219,7 @@ def _make_handler(state: RemoteBackendState):
 
         def log_message(self, format: str, *args: Any) -> None:
             msg = format % args if args else format
-            if "/api/queue" in msg:
+            if "/api/queue" in msg or "/api/ps3/push/status" in msg:
                 return
             print(f"[{self.client_address[0]}] {msg}", flush=True)
 
@@ -320,6 +413,10 @@ def _make_handler(state: RemoteBackendState):
                 )
                 return
 
+            if path == "/api/ps3/push/status":
+                self._send_json(200, state.get_ps3_ftp_status())
+                return
+
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
         def do_POST(self) -> None:
@@ -382,6 +479,25 @@ def _make_handler(state: RemoteBackendState):
                         "bundles": [b.to_index_entry() for b in bundles],
                     },
                 )
+                return
+
+            if path == "/api/ps3/push":
+                ok, msg = state.start_ps3_ftp_push(
+                    host=str(body.get("host", "")).strip(),
+                    port=int(body.get("port", 21) or 21),
+                    user=str(body.get("user", "anonymous")).strip() or "anonymous",
+                    password=str(body.get("password", "")),
+                    folders=list(body.get("folders", [])),
+                    packages_dir=str(body.get("packages_dir", "/dev_hdd0/packages") or "/dev_hdd0/packages"),
+                    exdata_dir=str(body.get("exdata_dir", "/dev_hdd0/exdata") or "/dev_hdd0/exdata"),
+                    webman_notify=bool(body.get("webman_notify", True)),
+                )
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+
+            if path == "/api/ps3/push/cancel":
+                state.cancel_ps3_ftp_push()
+                self._send_json(200, {"ok": True})
                 return
 
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})

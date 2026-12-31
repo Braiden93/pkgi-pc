@@ -115,6 +115,37 @@ def test_remote_cli_server_download_library_and_lan_pkgi_mirror(tmp_path: Path):
         r_range = requests.get(pkg_mirror_url, headers={"Range": "bytes=0-12"}, timeout=5)
         assert r_range.status_code == 206
         assert r_range.content == b"PS3_PKG_DATA_"
+
+        # Verify server-to-PS3 direct FTP push API (/api/ps3/push + /status)
+        from unittest.mock import patch as mock_patch
+
+        pushed_records: list[tuple[str, str]] = []
+
+        def _fake_push(host, port, user, password, files, **kwargs):
+            for sf in files:
+                pushed_records.append((sf.kind, sf.path.name))
+            return len(files), [f"Uploaded {len(files)} file(s)"]
+
+        with mock_patch("pkgi_pc.server.PS3FtpTransfer.push_files", side_effect=_fake_push):
+            ok_push, msg_push = client.start_ps3_push(
+                host="192.168.1.50",
+                port=21,
+                user="anonymous",
+                password="",
+                folders=[bundles[0].folder_name],
+                webman_notify=False,
+            )
+            assert ok_push, msg_push
+            deadline = time.monotonic() + 5.0
+            st = {}
+            while time.monotonic() < deadline:
+                st = client.get_ps3_push_status()
+                if not st.get("running"):
+                    break
+                time.sleep(0.05)
+            assert not st.get("running")
+            assert st.get("uploaded") == 2  # 1 PKG + 1 RAP
+            assert {k for k, _ in pushed_records} == {"PKG", "RAP"}
     finally:
         server.stop()
         upstream.shutdown()
