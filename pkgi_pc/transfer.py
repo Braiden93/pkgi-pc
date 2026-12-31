@@ -111,7 +111,7 @@ class PS3FtpTransfer:
     @staticmethod
     def test_connection(host: str, port: int = 21, user: str = "anonymous", password: str = "", timeout: int = 8) -> tuple[bool, str]:
         try:
-            with ftplib.FTP() as ftp:
+            with ftplib.FTP(encoding="latin-1") as ftp:
                 ftp.connect(host, port, timeout=timeout)
                 ftp.login(user or "anonymous", password or "")
                 welcome = ftp.getwelcome()
@@ -148,7 +148,7 @@ class PS3FtpTransfer:
         total_bytes = sum(f.size for f in files)
         sent_total = 0
 
-        with ftplib.FTP() as ftp:
+        with ftplib.FTP(encoding="latin-1") as ftp:
             ftp.connect(host, port, timeout=15)
             ftp.login(user or "anonymous", password or "")
             ftp.set_pasv(True)
@@ -283,7 +283,7 @@ class PS3FtpTransfer:
         bak_dir = "pkgi_pc_backup"
         legacy_bak = "config.txt.pkgi_pc.bak"
         try:
-            with ftplib.FTP() as ftp:
+            with ftplib.FTP(encoding="latin-1") as ftp:
                 ftp.connect(host.strip(), int(port or 21), timeout=timeout)
                 ftp.login(user.strip() or "anonymous", password or "")
                 ftp.set_pasv(True)
@@ -365,7 +365,7 @@ class PS3FtpTransfer:
         bak_dir = "pkgi_pc_backup"
         legacy_bak = "config.txt.pkgi_pc.bak"
         try:
-            with ftplib.FTP() as ftp:
+            with ftplib.FTP(encoding="latin-1") as ftp:
                 ftp.connect(host.strip(), int(port or 21), timeout=timeout)
                 ftp.login(user.strip() or "anonymous", password or "")
                 ftp.set_pasv(True)

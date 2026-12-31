@@ -12,7 +12,8 @@ class _FakePs3Ftp:
     fs: dict[str, bytes] = {}
     dirs: set[str] = set()
 
-    def __init__(self):
+    def __init__(self, encoding: str = "latin-1"):
+        self.encoding = encoding
         self.cwd_path = ""
 
     def __enter__(self):
