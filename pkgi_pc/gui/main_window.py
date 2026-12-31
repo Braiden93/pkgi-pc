@@ -956,7 +956,10 @@ class MainWindow(QMainWindow):
         lc_layout.setContentsMargins(14, 12, 14, 12)
         lc_layout.setSpacing(8)
 
-        lc_hdr = QHBoxLayout()
+        lc_hdr_w = QWidget()
+        lc_hdr_w.setFixedHeight(32)
+        lc_hdr = QHBoxLayout(lc_hdr_w)
+        lc_hdr.setContentsMargins(0, 0, 0, 0)
         lc_hdr.setSpacing(8)
         lc_title = QLabel("Local Library (This PC)")
         lc_title.setObjectName("sectionTitle")
@@ -970,7 +973,7 @@ class MainWindow(QMainWindow):
         btn_ref_local.setIcon(svg_icon("refresh", "#94a3b8", "#ffffff", 13))
         btn_ref_local.clicked.connect(self._refresh_smb_local_bundles)
         lc_hdr.addWidget(btn_ref_local)
-        lc_layout.addLayout(lc_hdr)
+        lc_layout.addWidget(lc_hdr_w)
 
         self.smb_local_search_input = QLineEdit()
         self.smb_local_search_input.setPlaceholderText("Filter local games...")
@@ -982,11 +985,14 @@ class MainWindow(QMainWindow):
         self.smb_local_table.setHorizontalHeaderLabels(["Game", "Title ID", "PKGs", "RAPs", "Size"])
         self._style_table(self.smb_local_table, row_height=34)
         self.smb_local_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, w in ((1, 96), (2, 54), (3, 54), (4, 86)):
+        for col, w in ((1, 112), (2, 52), (3, 52), (4, 100)):
             self.smb_local_table.setColumnWidth(col, w)
         lc_layout.addWidget(self.smb_local_table, stretch=1)
 
-        lc_actions = QHBoxLayout()
+        lc_foot_w = QWidget()
+        lc_foot_w.setFixedHeight(36)
+        lc_actions = QHBoxLayout(lc_foot_w)
+        lc_actions.setContentsMargins(0, 0, 0, 0)
         lc_actions.setSpacing(8)
         self.archive_move_cb = QCheckBox("Move (delete local)")
         self.archive_move_cb.setChecked(self.settings.archive_move_files)
@@ -1002,7 +1008,7 @@ class MainWindow(QMainWindow):
         self.btn_archive_sel.setIcon(svg_icon("upload", "#ffffff", "#ffffff", 14))
         self.btn_archive_sel.clicked.connect(lambda: self._start_archive_transfer(selected_only=True))
         lc_actions.addWidget(self.btn_archive_sel)
-        lc_layout.addLayout(lc_actions)
+        lc_layout.addWidget(lc_foot_w)
         dual.addWidget(local_card)
 
         # Right pane: Remote SMB Archive
@@ -1012,7 +1018,10 @@ class MainWindow(QMainWindow):
         rc_layout.setContentsMargins(14, 12, 14, 12)
         rc_layout.setSpacing(8)
 
-        rc_hdr = QHBoxLayout()
+        rc_hdr_w = QWidget()
+        rc_hdr_w.setFixedHeight(32)
+        rc_hdr = QHBoxLayout(rc_hdr_w)
+        rc_hdr.setContentsMargins(0, 0, 0, 0)
         rc_hdr.setSpacing(8)
         rc_title = QLabel("SMB Archive (Share)")
         rc_title.setObjectName("sectionTitle")
@@ -1021,7 +1030,12 @@ class MainWindow(QMainWindow):
         self.archive_summary_label.setObjectName("countPill")
         rc_hdr.addWidget(self.archive_summary_label)
         rc_hdr.addStretch()
-        rc_layout.addLayout(rc_hdr)
+        btn_ref_smb = QPushButton("Refresh")
+        btn_ref_smb.setObjectName("ghostButton")
+        btn_ref_smb.setIcon(svg_icon("refresh", "#94a3b8", "#ffffff", 13))
+        btn_ref_smb.clicked.connect(self.refresh_archive_index)
+        rc_hdr.addWidget(btn_ref_smb)
+        rc_layout.addWidget(rc_hdr_w)
 
         self.archive_search_input = QLineEdit()
         self.archive_search_input.setPlaceholderText("Filter SMB archive...")
@@ -1033,18 +1047,21 @@ class MainWindow(QMainWindow):
         self.archive_table.setHorizontalHeaderLabels(["Game", "Title ID", "Updates", "RAPs", "Size"])
         self._style_table(self.archive_table, row_height=34)
         self.archive_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, w in ((1, 96), (2, 82), (3, 54), (4, 86)):
+        for col, w in ((1, 112), (2, 78), (3, 52), (4, 100)):
             self.archive_table.setColumnWidth(col, w)
         rc_layout.addWidget(self.archive_table, stretch=1)
 
-        rc_prog_row = QHBoxLayout()
+        rc_foot_w = QWidget()
+        rc_foot_w.setFixedHeight(36)
+        rc_prog_row = QHBoxLayout(rc_foot_w)
+        rc_prog_row.setContentsMargins(0, 0, 0, 0)
         rc_prog_row.setSpacing(8)
         prog_lbl = QLabel("Transfer:")
         prog_lbl.setObjectName("mutedLabel")
         rc_prog_row.addWidget(prog_lbl)
         self.smb_progress = QProgressBar()
         rc_prog_row.addWidget(self.smb_progress, stretch=1)
-        rc_layout.addLayout(rc_prog_row)
+        rc_layout.addWidget(rc_foot_w)
         dual.addWidget(remote_card)
 
         dual.setSizes([540, 540])
